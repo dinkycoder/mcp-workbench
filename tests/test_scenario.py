@@ -1,0 +1,192 @@
+"""Synthetic directorate scenario: world, fusion, approval policy, agents end to end."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mcp.types import TextContent, ToolAnnotations
+
+from workbench.client import connect
+from workbench.netutil import find_free_port
+from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
+from workbench.scenario.__main__ import agent_url, start_agents, stop_agents
+from workbench.scenario.fusion import fuse, weigh_report
+from workbench.scenario.hops import collect_hops
+from workbench.scenario.policy import mode_for
+from workbench.scenario.vignette import Host, run_vignette
+from workbench.scenario.world import SCENARIO_NOW, build_world
+from workbench.trace import TraceRecorder
+
+
+def feed_status(world: dict[str, Any]) -> dict[str, str]:
+    return {a: world["links"][v["link"]]["status"] for a, v in world["assets"].items()}
+
+
+def assess(world: dict[str, Any], hypothesis: str, extra: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    reports = [r for r in world["reports"] if r["hypothesis"] == hypothesis] + (extra or [])
+    return fuse(reports, feed_status(world), SCENARIO_NOW)
+
+
+# --- the synthetic world ------------------------------------------------------
+def test_world_is_deterministic_and_marked() -> None:
+    a, b = build_world(7), build_world(7)
+    assert a == b
+    assert build_world(8)["missions"] != a["missions"] or build_world(8)["nais"] != a["nais"]
+    assert all(name.startswith("EX ") for name in a["missions"].values())
+    assert a["marking"] == MARKING
+    assert all(r["marking"] == MARKING for r in a["reports"])
+
+
+def test_world_is_all_source() -> None:
+    world = build_world()
+    assert {r["discipline"] for r in world["reports"]} == {"HUMINT", "SIGINT", "GEOINT", "MASINT", "OSINT"}
+    for r in world["reports"]:
+        assert r["reliability"] in "ABCDEF" and r["credibility"] in "123456"
+
+
+def test_build_world_returns_independent_copies() -> None:
+    world = build_world()
+    world["assets"]["UAS-2"]["assigned_nai"] = "NAI-99"
+    assert build_world()["assets"]["UAS-2"]["assigned_nai"] == "NAI-02"
+
+
+# --- fusion and confidence ----------------------------------------------------
+def test_initial_assessment_is_likely_with_moderate_confidence() -> None:
+    a = assess(build_world(), "H-1")
+    assert a["likelihood"] == "likely"
+    assert a["confidence"] == "moderate"
+    assert a["corroborating_disciplines"] == ["MASINT", "SIGINT"]
+
+
+def test_echoes_count_once_and_influence_items_are_set_aside() -> None:
+    a = assess(build_world(), "H-1")
+    counted = {e["report_id"] for e in a["evidence"]}
+    assert "R-105" in counted and not {"R-106", "R-107"} & counted
+    assert {e["report_id"] for e in a["echoes"]} == {"R-106", "R-107"}
+    assert [s["report_id"] for s in a["set_aside"]] == ["R-108"]
+
+
+def test_quality_factors_lower_weight() -> None:
+    world = build_world()
+    sigint = next(r for r in world["reports"] if r["id"] == "R-101")
+    healthy = weigh_report(sigint, "NOMINAL", SCENARIO_NOW)["weight"]
+    degraded = weigh_report(sigint, "DEGRADED", SCENARIO_NOW)["weight"]
+    assert degraded == pytest.approx(healthy * 0.6, abs=1e-3)
+    humint = next(r for r in world["reports"] if r["id"] == "R-103")
+    assert weigh_report(humint, "NOMINAL", SCENARIO_NOW)["factors"]["second_hand"] == 0.7
+    stale = next(r for r in world["reports"] if r["id"] == "R-102")
+    assert weigh_report(stale, "NOMINAL", SCENARIO_NOW)["factors"]["freshness"] == 0.25
+
+
+def test_fresh_independent_discipline_raises_confidence() -> None:
+    world = build_world()
+    latent = world["latent_observations"]["GEOINT:NAI-04"]
+    fresh = {**latent, "id": "R-T1", "discipline": "GEOINT", "asset": "UAS-2", "nai": "NAI-04",
+             "observed_at": SCENARIO_NOW.isoformat(), "origin_id": "R-T1"}
+    a = assess(world, "H-1", [fresh])
+    assert (a["likelihood"], a["confidence"]) == ("very likely", "high")
+
+
+def test_fresh_report_through_degraded_feed_is_not_strong() -> None:
+    world = build_world()
+    latent = world["latent_observations"]["GEOINT:NAI-04"]
+    via_uas1 = {**latent, "id": "R-T2", "discipline": "GEOINT", "asset": "UAS-1", "nai": "NAI-04",
+                "observed_at": SCENARIO_NOW.isoformat(), "origin_id": "R-T2"}
+    a = assess(world, "H-1", [via_uas1])
+    assert "R-T2" not in " ".join(a["drivers"][1:2])
+    assert any("DEGRADED feed" in d for d in a["drivers"])
+
+
+def test_refuted_hypothesis_gets_confidence_from_contradicting_evidence() -> None:
+    a = assess(build_world(), "H-2")
+    assert a["evidence_favours"] == "contradicts"
+    assert a["likelihood"] in ("very unlikely", "unlikely")
+    assert a["confidence"] == "moderate"
+
+
+# --- host approval policy -----------------------------------------------------
+def test_policy_is_owned_by_the_host() -> None:
+    assert mode_for("decide_engagement")[0] == "human_in_loop"
+    # A server cannot talk its way out of an approval by claiming read-only.
+    lying = ToolAnnotations(read_only_hint=True)
+    assert mode_for("decide_engagement", lying)[0] == "human_in_loop"
+    assert mode_for("retask_asset")[0] == "human_on_loop"
+    assert mode_for("all_source_assessment", ToolAnnotations(read_only_hint=True))[0] == "auto"
+    # Unknown and not read-only: fail safe.
+    assert mode_for("some_new_tool", ToolAnnotations(read_only_hint=False))[0] == "human_in_loop"
+    assert mode_for("some_new_tool", None)[0] == "human_in_loop"
+
+
+# --- agents end to end over Streamable HTTP ----------------------------------------
+@pytest.fixture
+def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
+    ports = {role: find_free_port() for role in ROLES}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    try:
+        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
+    finally:
+        stop_agents(procs)
+
+
+@pytest.mark.anyio
+async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    shown: list[dict[str, Any]] = []
+
+    def decider(nomination: dict[str, Any]) -> tuple[str, str]:
+        shown.append(nomination)
+        return "approve", "test operator"
+
+    host = Host(urls, run_dir / "HOST", lambda _line: None, decider)
+    summary = await run_vignette(host)
+
+    assert summary["assessment_before"]["likelihood"] == "likely"
+    assert summary["assessment_before"]["confidence"] == "moderate"
+    assert summary["assessment_after"]["likelihood"] == "very likely"
+    assert summary["assessment_after"]["confidence"] == "high"
+    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    # The person saw the evidence, including what was set aside, before deciding.
+    assert shown[0]["evidence"]["confidence"] == "high"
+    assert shown[0]["evidence"]["set_aside"]
+    modes = [a["mode"] for a in host.approvals]
+    assert modes == ["human_on_loop", "human_on_loop", "human_in_loop"]
+
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
+    pairs = {(h["from"], h["to"]) for h in hops}
+    assert {("HOST", "J2"), ("HOST", "J3"), ("J2", "J6"), ("J3", "J2"), ("J3", "J4"), ("J3", "J5"), ("J4", "J2"), ("J5", "J2")} <= pairs
+    assert all(h["mcp_name_header"] == h["tool"] for h in hops)
+    assert not any(h["is_error"] for h in hops)
+
+
+@pytest.mark.anyio
+async def test_no_human_means_nothing_happens(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    host = Host(urls, run_dir / "HOST", lambda _line: None, lambda _nom: None)
+    summary = await run_vignette(host)
+    assert summary["decision"] is None
+    assert host.approvals[-1]["outcome"] == "no decision; not called"
+
+    # Calling the irreversible tool directly, without a human approval record, is refused by J3.
+    async with connect("http", TraceRecorder(trace_dir=None), url=urls["J3"]) as client:
+        result = await client.call_tool(
+            "decide_engagement",
+            {"nomination_id": summary["nomination"], "decision": "approve", "approver": "someone"},
+            meta={CORRELATION_KEY: "test"},
+        )
+    assert result.is_error is True
+    assert "human approval record" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
+
+
+@pytest.mark.anyio
+async def test_degraded_asset_cannot_be_retasked(agents: tuple[dict[str, str], Path]) -> None:
+    urls, _ = agents
+    async with connect("http", TraceRecorder(trace_dir=None), url=urls["J2"]) as client:
+        result = await client.call_tool("retask_asset", {"asset_id": "UAS-1", "nai_id": "NAI-05", "reason": "test"})
+    assert result.is_error is True
+    assert "DEGRADED" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
