@@ -38,19 +38,24 @@ from workbench.scenario.llm import DEFAULT_ANTHROPIC_MODEL, PROVIDERS, LLMConfig
 from workbench.scenario.probes import run_probes
 from workbench.scenario.processes import AgentStartError, agent_url, gateway_url, launch, parse_ports
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
+from workbench.trace.chain import verify_tree
 from workbench.scenario.world import build_world
 from workbench.trace import TraceRecorder
 
 def cmd_serve(args: argparse.Namespace) -> None:
     from workbench.scenario.agents import build_agent
 
+    from workbench.scenario.approval import ENV_APPROVAL_PUBLIC_KEY
+
     ports = parse_ports(args.ports)
     recorder = TraceRecorder(trace_dir=Path(args.trace_dir) if args.trace_dir else None)
+    # Slice 4b: J3 verifies signed human approvals with the host's public key.
+    approval_public = os.environ.get(ENV_APPROVAL_PUBLIC_KEY) if args.role == "J3" else None
     warn_if_exposed(args.host, f"The {args.role} agent")
     print(f"{args.role} agent ({ROLES[args.role]}): {agent_url(args.host, ports[args.role])}  [{MARKING}]", file=sys.stderr, flush=True)
     if not args.gateway:
         urls = {r: agent_url(args.host, p) for r, p in ports.items() if r != args.role}
-        server = build_agent(args.role, build_world(args.seed), urls, recorder)
+        server = build_agent(args.role, build_world(args.seed), urls, recorder, approval_public_key=approval_public)
         server.run(transport="streamable-http", host=args.host, port=ports[args.role], streamable_http_path=DEFAULT_MCP_PATH)
         return
     # Slice 4a: peers are reached through the gateway, every call is signed with
@@ -63,7 +68,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if own_key is None or gateway_key is None:
         raise SystemExit(f"--gateway needs {ENV_AGENT_KEY} and {ENV_GATEWAY_KEY} in the environment (set by run/up).")
     urls = {r: gateway_url(args.gateway, r) for r in ROLES if r != args.role}
-    server = build_agent(args.role, build_world(args.seed), urls, recorder, Signer(args.role, own_key))
+    server = build_agent(args.role, build_world(args.seed), urls, recorder, Signer(args.role, own_key),
+                         approval_public_key=approval_public)
     app = RequireGateway(server.streamable_http_app(streamable_http_path=DEFAULT_MCP_PATH, host=args.host), gateway_key)
     uvicorn.run(app, host=args.host, port=ports[args.role], log_config=None)
 
@@ -143,7 +149,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     if running.gateway_port:
         print(f"Gateway on port {running.gateway_port}: every call is signed and checked against the access policy.")
     try:
-        host = Host(urls, run_dir / "HOST", print, make_decider(args), signer=running.host_signer)
+        host = Host(urls, run_dir / "HOST", print, make_decider(args), signer=running.host_signer,
+                    approval_key=running.approval_key)
         if config is None:
             summary = anyio.run(run_vignette, host)
         else:
@@ -163,6 +170,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(table)
     summary["approvals"] = host.approvals
     summary["hop_count"] = len(hops)
+    # Slice 4b: recompute every participant's hash chain before writing the summary.
+    summary["trace_verification"] = verify_tree(run_dir)
+    print("\nTrace check (hash chains; also: python -m workbench.trace verify <run directory>):")
+    for who, result in summary["trace_verification"].items():
+        print(f"  {who:<8} {'verified, ' if result['ok'] else ''}{result['summary']}")
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (run_dir / "hops.txt").write_text(table + "\n", encoding="utf-8")
     print(f"\nSummary, hops and every agent's trace: {run_dir}")

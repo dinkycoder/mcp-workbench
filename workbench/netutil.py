@@ -48,6 +48,20 @@ def find_free_port(host: str = "127.0.0.1") -> int:
         return int(sock.getsockname()[1])
 
 
+def find_free_ports(count: int, host: str = "127.0.0.1") -> list[int]:
+    """``count`` different unused ports. All sockets stay open until every port
+    is chosen, so the OS cannot hand out the same port twice (calling
+    ``find_free_port`` in a loop can)."""
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
+    try:
+        for sock in socks:
+            sock.bind((host, 0))
+        return [int(sock.getsockname()[1]) for sock in socks]
+    finally:
+        for sock in socks:
+            sock.close()
+
+
 def port_is_open(host: str, port: int, timeout: float = 0.2) -> bool:
     """Return True if something is accepting TCP connections on host:port."""
     try:

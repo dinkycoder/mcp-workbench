@@ -56,13 +56,17 @@ def _spawn(name: str, args: list[str], env: dict[str, str], run_dir: Path | None
 
 def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None, *,
                  gateway_port: int | None = None, keys: dict[str, bytes] | None = None,
-                 ) -> list[subprocess.Popen[bytes]]:
+                 approval_public_key: str | None = None) -> list[subprocess.Popen[bytes]]:
     """Start one process per directorate (and the gateway, if asked) and wait until all listen.
 
     With ``gateway_port`` (slice 4a), each agent gets only its own key and the
     gateway's verification key, reaches its peers through the gateway, and
     accepts only gateway-forwarded requests; the gateway gets every key.
+
+    ``approval_public_key`` (slice 4b) goes to J3 only, to verify the host's
+    signed human approvals. Without it J3 refuses every decision.
     """
+    from workbench.scenario.approval import ENV_APPROVAL_PUBLIC_KEY
     from workbench.scenario.identity import ENV_AGENT_KEY, ENV_ALL_KEYS, ENV_GATEWAY_KEY, GATEWAY, keys_to_env
 
     listen = dict(ports)
@@ -70,6 +74,8 @@ def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | No
         if keys is None:
             raise ValueError("a gateway needs the participants' keys")
         listen[GATEWAY] = gateway_port
+    if len(set(listen.values())) != len(listen):
+        raise AgentStartError(f"Each agent and the gateway need their own port: {listen}")
     busy = [f"{r}:{p}" for r, p in listen.items() if port_is_open(host, p)]
     if busy:
         raise AgentStartError(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or choose other ports.")
@@ -81,6 +87,8 @@ def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | No
         args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
                 "--ports", port_arg, "--seed", str(seed)]
         env = dict(base_env)
+        if role == "J3" and approval_public_key:
+            env[ENV_APPROVAL_PUBLIC_KEY] = approval_public_key
         if gateway_port is not None:
             assert keys is not None
             args += ["--gateway", f"http://{host}:{gateway_port}"]
@@ -131,6 +139,7 @@ class Launch:
     direct_urls: dict[str, str]
     gateway_port: int | None = None
     keys: dict[str, bytes] = field(default_factory=dict, repr=False)
+    approval_key: Any = field(default=None, repr=False)  # slice 4b: the host's Ed25519 key
 
     @property
     def host_signer(self) -> Any:
@@ -144,13 +153,22 @@ class Launch:
 
 def launch(host: str, ports: dict[str, int], seed: int, run_dir: Path | None,
            gateway_port: int | None = None) -> Launch:
-    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a)."""
+    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a).
+
+    Always generates the host's approval key pair (slice 4b) and gives J3 the
+    public half; the private half stays in the returned ``Launch``.
+    """
+    from workbench.scenario.approval import ApprovalKey
+
+    approval = ApprovalKey.generate()
     direct = {r: agent_url(host, p) for r, p in ports.items()}
     if gateway_port is None:
-        return Launch(start_agents(host, ports, seed, run_dir), direct, direct)
+        procs = start_agents(host, ports, seed, run_dir, approval_public_key=approval.public_b64)
+        return Launch(procs, direct, direct, approval_key=approval)
     from workbench.scenario.identity import generate_keys
 
     keys = generate_keys(["HOST", *ROLES])
-    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys)
+    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys,
+                         approval_public_key=approval.public_b64)
     urls = {r: gateway_url(f"http://{host}:{gateway_port}", r) for r in ports}
-    return Launch(procs, urls, direct, gateway_port, keys)
+    return Launch(procs, urls, direct, gateway_port, keys, approval)

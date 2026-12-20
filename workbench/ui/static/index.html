@@ -133,6 +133,7 @@
     <section id="scn-decision" class="panel decision" aria-labelledby="scn-decision-h" hidden>
       <h2 id="scn-decision-h" tabindex="-1">Human in the loop: your decision is required</h2>
       <div id="scn-nomination"></div>
+      <p id="scn-signing" class="hint"></p>
       <label for="scn-approver">Your name or role (recorded with the decision)</label>
       <input id="scn-approver" type="text" autocomplete="off" spellcheck="false">
       <div class="row">
@@ -142,6 +143,14 @@
       </div>
       <p class="hint">Only the decision and your name are recorded; no effects are simulated. Leave pending: nothing happens.</p>
       <p id="scn-decision-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <section id="scn-integrity" class="panel" aria-labelledby="integrity-h" hidden>
+      <h2 id="integrity-h">Integrity checks (slice 4b)</h2>
+      <p id="scn-approval"></p>
+      <h3>Trace hash chains, per participant</h3>
+      <ul id="scn-verify" class="verify"></ul>
+      <p class="hint">Check them again at any time with <code>python -m workbench.trace verify &lt;run directory&gt;</code>.</p>
     </section>
 
     <div class="scenario-grid">

@@ -15,8 +15,9 @@ from mcp.types import TextContent, ToolAnnotations
 
 from tests.conftest import start_process, stop_process
 from workbench.client import connect
-from workbench.netutil import find_free_port
+from workbench.netutil import find_free_port, find_free_ports
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
+from workbench.scenario.approval import evidence_hash
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -126,7 +127,7 @@ def test_policy_is_owned_by_the_host() -> None:
 
 # --- agents end to end over Streamable HTTP ----------------------------------------
 @pytest.mark.anyio
-async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
+async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path], approval_key) -> None:  # noqa: ANN001
     urls, run_dir = agents
     shown: list[dict[str, Any]] = []
 
@@ -134,14 +135,19 @@ async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, s
         shown.append(nomination)
         return "approve", "test operator"
 
-    host = Host(urls, run_dir / "HOST", lambda _line: None, decider)
+    host = Host(urls, run_dir / "HOST", lambda _line: None, decider, approval_key=approval_key)
     summary = await run_vignette(host)
 
     assert summary["assessment_before"]["likelihood"] == "likely"
     assert summary["assessment_before"]["confidence"] == "moderate"
     assert summary["assessment_after"]["likelihood"] == "very likely"
     assert summary["assessment_after"]["confidence"] == "high"
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["decided_by"] == "test operator"
+    # Slice 4b: the decision record keeps the signature J3 verified, and which key made it.
+    approval = summary["decision"]["approval"]
+    assert approval["verified_by"] == "J3" and approval["key_fingerprint"] == approval_key.fingerprint
+    assert approval["evidence_sha256"] == evidence_hash(shown[0]["evidence"])
     # The person saw the evidence, including what was set aside, before deciding.
     assert shown[0]["evidence"]["confidence"] == "high"
     assert shown[0]["evidence"]["set_aside"]
@@ -196,7 +202,7 @@ def ui_url() -> Iterator[str]:
 
 def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
     """The Scenario tab's API: start J2-J6, pause for a human, record the decision, stop."""
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     with httpx2.Client(base_url=ui_url, timeout=60) as http:
         started = http.post("/api/scenario/start", json={"ports": ports})
         assert started.status_code == 200, started.text
@@ -216,6 +222,7 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
         waiting = wait_for("awaiting_decision")
         assert waiting["pending"]["status"] == "PENDING_HUMAN_DECISION"
+        assert waiting["approval_key"].startswith("ed25519:")  # slice 4b: the fingerprint, never the key
         assert waiting["pending"]["evidence"]["confidence"] == "high"
         # The irreversible step has not been called yet.
         assert "decide_engagement" not in [h["tool"] for h in waiting["hops"]]
@@ -226,6 +233,10 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
         done = wait_for("finished")
         assert done["decision"] == {"decision": "reject", "approver": "Watch officer"}
         assert done["summary"]["decision"]["status"] == "REJECTED"
+        # Slice 4b: the rejection was signed with the run's key and J3 verified it; every trace verifies.
+        assert done["summary"]["decision"]["approval"]["key_fingerprint"] == waiting["approval_key"]
+        checks = done["summary"]["trace_verification"]
+        assert {"HOST", "J2", "J3", "GATEWAY"} <= set(checks) and all(c["ok"] for c in checks.values())
         hops = done["hops"]
         assert len(hops) == 22
         assert hops[-1]["tool"] == "decide_engagement" and hops[-1]["mode"] == "human_in_loop"
@@ -237,7 +248,7 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
 def test_ui_scenario_model_driver(ui_url: str) -> None:
     """Slice 3 from the UI: the model driver (scripted provider) stops at the same human gate."""
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     with httpx2.Client(base_url=ui_url, timeout=60) as http:
         assert http.post("/api/scenario/start", json={"driver": "oracle"}).status_code == 400
         snap = http.get("/api/scenario").json()

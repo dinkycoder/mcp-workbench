@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +41,8 @@ from workbench.scenario.llm import (
     LLMConfig, ModelSession, ModelTurn, PlanStep, ScriptedSession, ToolCall, ToolSpec, open_session,
 )
 from workbench.scenario.vignette import Host, ToolFailed, human_decision
+from workbench.trace.chain import ChainedLog
+from workbench.trace.recorder import utc_timestamp
 
 SEPARATOR = "__"
 MAX_RESULT_CHARS = 12000  # keep one tool result from flooding the model's context
@@ -106,16 +107,11 @@ class _Transcript:
     """Append-only JSONL record of the model side of the conversation."""
 
     def __init__(self, path: Path | None) -> None:
-        self.path = path
-        if path:
-            path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = ChainedLog(path) if path else None  # hash-chained (slice 4b)
 
     def write(self, record: dict[str, Any]) -> None:
-        if not self.path:
-            return
-        record = {"ts": datetime.now(UTC).isoformat(timespec="milliseconds"), "marking": MARKING, **record}
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, default=str) + "\n")
+        if self.log is not None:
+            self.log.append({"ts": utc_timestamp(), "marking": MARKING, **record})
 
 
 async def model_tools(host: Host) -> tuple[list[ToolSpec], dict[str, tuple[str, str]], list[str]]:

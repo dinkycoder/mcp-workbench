@@ -38,6 +38,7 @@ from mcp.types import TextContent, ToolAnnotations
 from workbench import __version__
 from workbench.client import connect
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING, META_PREFIX, ROLES
+from workbench.scenario.approval import verify_approval
 from workbench.scenario.fusion import FRESH_HOURS, age_hours, confidence_at_least, fuse
 from workbench.scenario.world import SCENARIO_NOW
 from workbench.trace import TraceRecorder
@@ -363,7 +364,8 @@ def build_j5(world: dict[str, Any], peers: Peers) -> MCPServer:
 
 
 # --------------------------------------------------------------------------- J3
-def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
+def build_j3(world: dict[str, Any], peers: Peers, approval_public_key: str | None = None) -> MCPServer:
+    """J3. ``approval_public_key`` (slice 4b) verifies the host's signed human approvals."""
     mcp = _server("J3")
     nominations: dict[str, dict[str, Any]] = {}
 
@@ -437,14 +439,19 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
         if nom["status"] != "PENDING_HUMAN_DECISION":
             raise ToolError(f"{nomination_id} was already decided: {nom['status']}.")
         # Defence in depth: the host must attach the human approval record it
-        # collected. The server cannot verify a human from here (week 5 adds
-        # signed approvals); it can refuse calls that do not even claim one.
+        # collected, signed with the operator console's Ed25519 key (slice 4b).
+        # J3 holds only the public key: it can check an approval, never make one.
         record = (ctx.request_context.meta or {}).get(APPROVAL_KEY)
-        if not isinstance(record, dict) or record.get("approver") != approver or record.get("decision") != decision:
-            raise ToolError("Refused: no matching human approval record in _meta. A person must decide before this tool is called.")
+        why = verify_approval(approval_public_key, record, nomination_id=nomination_id, decision=decision,
+                              approver=approver, evidence=nom["evidence"])
+        if why:
+            raise ToolError(f"Refused: {why}. A person must decide, and the operator console must sign it.")
         nom["status"] = "APPROVED" if decision == "approve" else "REJECTED"
         nom["decided_by"] = approver
-        nom["decided_at"] = record.get("decided_at")
+        nom["decided_at"] = record["decided_at"]
+        # Keep the proof with the decision: the signature and what it covers, never a private key.
+        nom["approval"] = {k: record[k] for k in ("algorithm", "key_fingerprint", "signature", "evidence_sha256")}
+        nom["approval"]["verified_by"] = "J3"
         return _product("J3", "engagement decision record", ctx, {
             **nom, "effects": "none (notional exercise: the decision is recorded and nothing else happens).",
         })
@@ -456,8 +463,11 @@ BUILDERS = {"J2": build_j2, "J3": build_j3, "J4": build_j4, "J5": build_j5, "J6"
 
 
 def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder,
-                signer: Any = None) -> MCPServer:
+                signer: Any = None, approval_public_key: str | None = None) -> MCPServer:
     """Build one directorate's MCP server, wired to its peers."""
     if role not in BUILDERS:
         raise ValueError(f"Unknown role {role!r}; expected one of {', '.join(BUILDERS)}")
-    return BUILDERS[role](world, Peers(role, peer_urls, recorder, signer))
+    peers = Peers(role, peer_urls, recorder, signer)
+    if role == "J3":
+        return build_j3(world, peers, approval_public_key)
+    return BUILDERS[role](world, peers)

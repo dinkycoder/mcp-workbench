@@ -33,6 +33,7 @@ from mcp.types import TextContent
 from workbench.client import connect
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
 from workbench.scenario.agents import APPROVAL_KEY
+from workbench.scenario.approval import ApprovalKey
 from workbench.scenario.policy import mode_for
 from workbench.trace import TraceRecorder
 
@@ -59,9 +60,12 @@ class Host:
     """The operator console: calls directorates and enforces the approval policy."""
 
     def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider,
-                 signer: Any = None) -> None:
+                 signer: Any = None, approval_key: ApprovalKey | None = None) -> None:
         self.urls = urls
         self.signer = signer  # slice 4a: signs every call as HOST (None without the gateway)
+        # Slice 4b: signs human approvals. J3 holds the public half; without
+        # this key the host cannot get any decision accepted (fail safe).
+        self.approval_key = approval_key
         self.recorder = TraceRecorder(trace_dir=trace_dir)
         self.correlation_id = f"run-{uuid.uuid4().hex[:8]}"
         self.say = say
@@ -180,13 +184,25 @@ async def human_decision(host: Host, nom: dict[str, Any], summary: dict[str, Any
         host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", "outcome": "no decision; not called"})
         return
     decision, approver = choice
-    record = {"approver": approver, "decision": decision, "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
-    host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", **record})
+    # Slice 4b: sign what the person decided AND a hash of the evidence they
+    # were shown, so J3 can tell if anything changed on the way.
+    if host.approval_key is not None:
+        record = host.approval_key.sign(nomination_id=nom["id"], decision=decision, approver=approver,
+                                        evidence=nom["evidence"])
+        say(f"   Approval signed with the operator console's key {record['key_fingerprint']}.")
+    else:
+        record = {"approver": approver, "decision": decision, "nomination_id": nom["id"],
+                  "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        say("   No approval key: the record is unsigned, so J3 will refuse it.")
+    host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop",
+                           **{k: v for k, v in record.items() if k != "signature"}})
     result = await host.call("J3", "decide_engagement",
                              {"nomination_id": nom["id"], "decision": decision, "approver": approver},
                              extra_meta={APPROVAL_KEY: record})
-    summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
-    say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
+    summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"],
+                           "approval": result.get("approval")}
+    say(f"   {result['id']} {result['status']} by {result['decided_by']}; J3 verified the signature. "
+        f"Effects: {result['effects']}")
 
 
 def describe_nomination(nom: dict[str, Any]) -> str:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,10 +11,11 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from workbench.netutil import find_free_port
+from workbench.netutil import find_free_ports
 from workbench.scenario import ROLES
 from workbench.scenario.acl import check
 from workbench.scenario.agents import APPROVAL_KEY
+from workbench.trace.chain import verify_tree
 from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.identity import (
@@ -72,7 +75,8 @@ def test_access_policy_is_default_deny() -> None:
 def gated(tmp_path: Path) -> Iterator[tuple[Launch, Path]]:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    running = launch("127.0.0.1", {r: find_free_port() for r in ROLES}, 7, run_dir, find_free_port())
+    *agent_ports, gateway_port = find_free_ports(len(ROLES) + 1)
+    running = launch("127.0.0.1", dict(zip(ROLES, agent_ports)), 7, run_dir, gateway_port)
     try:
         yield running, run_dir
     finally:
@@ -83,9 +87,10 @@ def gated(tmp_path: Path) -> Iterator[tuple[Launch, Path]]:
 async def test_storyline_runs_through_the_gateway(gated: tuple[Launch, Path]) -> None:
     running, run_dir = gated
     host = Host(running.urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"),
-                signer=running.host_signer)
+                signer=running.host_signer, approval_key=running.approval_key)
     summary = await run_vignette(host)
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["approval"]["key_fingerprint"] == running.approval_key.fingerprint
 
     hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in running.urls.items()})
     assert len(hops) == 22 and not any(h["refused"] for h in hops)
@@ -107,6 +112,12 @@ async def test_storyline_runs_through_the_gateway(gated: tuple[Launch, Path]) ->
     # No key and no signature is written anywhere in the run directory.
     text = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in run_dir.rglob("*") if p.is_file())
     assert not any(key.hex() in text for key in running.keys.values())
+    private = running.approval_key.private.private_bytes_raw()
+    assert private.hex() not in text and base64.b64encode(private).decode() not in text
+    # Slice 4b: every participant's trace, the gateway's decisions included, verifies.
+    verified = verify_tree(run_dir)
+    assert {"HOST", "J2", "J3", "J4", "J5", "GATEWAY", "PROBE"} <= set(verified)
+    assert all(v["ok"] for v in verified.values()), verified
     assert '"x-workbench-signature": "<redacted>"' in text.lower()
 
 

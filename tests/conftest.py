@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from workbench.netutil import find_free_port, port_is_open
+from workbench.netutil import find_free_port, find_free_ports, port_is_open
 from workbench.trace import TraceRecorder
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -69,15 +69,27 @@ def http_server_url() -> Iterator[str]:
 
 
 @pytest.fixture
-def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
-    """The five synthetic directorate agents on free ports, with a run directory."""
+def approval_key():  # noqa: ANN201 - ApprovalKey; imported lazily like the scenario package
+    """The host's Ed25519 approval key (slice 4b). ``agents`` gives J3 its public half."""
+    from workbench.scenario.approval import ApprovalKey
+
+    return ApprovalKey.generate()
+
+
+@pytest.fixture
+def agents(tmp_path: Path, approval_key) -> Iterator[tuple[dict[str, str], Path]]:  # noqa: ANN001
+    """The five synthetic directorate agents on free ports, with a run directory.
+
+    J3 trusts ``approval_key``: pass it to ``Host(..., approval_key=...)`` to
+    get a decision accepted.
+    """
     from workbench.scenario import ROLES
     from workbench.scenario.processes import agent_url, start_agents, stop_agents
 
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    procs = start_agents("127.0.0.1", ports, 7, run_dir, approval_public_key=approval_key.public_b64)
     try:
         yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
     finally:

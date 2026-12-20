@@ -17,8 +17,9 @@ its tools, and the ``callerAgent`` value in ``_meta`` was only a claim. Now:
 
 Why HMAC and not certificates? Everything here runs on one machine, so a
 shared secret per participant is the smallest thing that teaches the idea
-(identity proved per request) with only the standard library. Slice 4b adds
-public-key signatures, where the verifier must not be able to sign.
+(identity proved per request) with only the standard library. Slice 4b uses
+public-key signatures (Ed25519) for human approvals, where the verifier must
+not be able to sign.
 
 Limits, on purpose: there is no replay cache (a captured request can be
 replayed for up to ``MAX_SKEW_SECONDS``), and anyone who can read a process's

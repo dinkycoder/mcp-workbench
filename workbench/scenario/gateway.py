@@ -38,6 +38,7 @@ from starlette.routing import Route
 
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
 from workbench.scenario.acl import check
+from workbench.trace.chain import ChainedLog
 from workbench.trace.recorder import utc_timestamp
 from workbench.scenario.identity import (
     AGENT_HEADER,
@@ -68,17 +69,14 @@ def _jsonrpc_fields(body: bytes) -> tuple[str | None, str | None, dict[str, Any]
 
 def build_gateway(agent_urls: dict[str, str], keys: dict[str, bytes], trace_dir: Path | None) -> Starlette:
     """The gateway app. ``agent_urls`` are the agents' own (loopback) URLs."""
-    log_path = trace_dir / "decisions.jsonl" if trace_dir else None
-    if log_path:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Hash-chained (slice 4b): an edited, removed or reordered decision shows up
+    # in ``python -m workbench.trace verify``.
+    log = ChainedLog(trace_dir / "decisions.jsonl") if trace_dir else None
     state: dict[str, httpx2.AsyncClient] = {}
 
     def record(entry: dict[str, Any]) -> None:
-        if log_path is None:
-            return
-        entry = {"ts": utc_timestamp(), "marking": MARKING, **entry}
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        if log is not None:
+            log.append({"ts": utc_timestamp(), "marking": MARKING, **entry})
 
     def refuse(status: int, reason: str, entry: dict[str, Any]) -> Response:
         record({**entry, "allowed": False, "status": status, "reason": reason})

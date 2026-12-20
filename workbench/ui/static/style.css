@@ -149,3 +149,8 @@ fieldset.driver { border: 1px solid var(--border); border-radius: 6px; padding: 
 fieldset.driver label { display: inline-flex; gap: .35rem; align-items: center; margin-right: 1.2rem; font-weight: normal; }
 fieldset.driver .hint { margin: .3rem 0 0; }
 .hop.refused .bar { outline: 2px dashed var(--err); outline-offset: -2px; }
+
+/* Slice 4b: integrity checks */
+.verify { list-style: none; padding: 0; margin: 0.25rem 0; }
+.verify li { padding: 0.2rem 0; }
+.verify .who { display: inline-block; min-width: 5.5rem; font-family: ui-monospace, Consolas, monospace; font-weight: 600; }

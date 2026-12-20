@@ -38,6 +38,7 @@ from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import LLMConfig, LLMConfigError
 from workbench.scenario.policy import mode_for
 from workbench.scenario.vignette import Choice, Host, run_vignette
+from workbench.trace.chain import verify_tree
 
 # idle -> starting -> running -> awaiting_decision -> running -> finished
 #                                                  \-> failed / stopped
@@ -89,6 +90,8 @@ class ScenarioRunner:
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
             "gateway": self.launch.gateway_port if self.launch else None,
+            # Slice 4b: the fingerprint of the key that signs approvals (public; never the key).
+            "approval_key": self.launch.approval_key.fingerprint if self.launch and self.launch.approval_key else None,
             "driver": self.driver,
             "model": model_settings(),
         }
@@ -132,7 +135,8 @@ class ScenarioRunner:
             self.status, self.error = "failed", str(exc)
             self.say(f"Could not start the agents: {exc}")
             raise RuntimeError(str(exc)) from exc
-        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer)
+        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer,
+                         approval_key=self.launch.approval_key)
         self.status = "running"
         task_group.start_soon(self._run)
 
@@ -193,6 +197,11 @@ class ScenarioRunner:
                     self.summary["probes"] = await run_probes(
                         self.urls, self.launch.direct_urls, self.launch.keys, self.host.correlation_id,
                         self.run_dir / "PROBE", self.say, self.run_dir / "GATEWAY" / "decisions.jsonl")
+                assert self.run_dir is not None
+                self.summary["trace_verification"] = await anyio.to_thread.run_sync(verify_tree, self.run_dir)
+                failed = [w for w, r in self.summary["trace_verification"].items() if not r["ok"]]
+                self.say("Trace check: every participant's hash chain verifies." if not failed
+                         else f"Trace check FAILED for {', '.join(failed)}.")
                 self.status = "finished"
                 if self.launch is not None and self.launch.gateway_port:
                     self.say("Run finished. The agents are still up behind the gateway. The Workbench tab is an unsigned "

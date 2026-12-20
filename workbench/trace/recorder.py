@@ -23,11 +23,15 @@ this schema (``None`` fields are still present, for predictable parsing)::
         "mcp_headers": {"MCP-Protocol-Version": "2026-07-28",
                          "Mcp-Method": "tools/call",
                          "Mcp-Name": "define_mcp_term"}
-      }
+      },
+      "prev_hash": "9f2c...",                # slice 4b: the previous record's hash
+      "hash": "41ab..."                      # SHA-256 of this record (see trace/chain.py)
     }
 
 The recorder keeps the newest records in an in-memory ring buffer (for the
 UI) and appends every record to ``traces/<timestamp>.jsonl`` (for later).
+Records are hash-chained (slice 4b), so ``python -m workbench.trace verify``
+can tell whether a file was edited, cut or reordered after it was written.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+from workbench.trace.chain import Chain
 
 Direction = Literal["client->server", "server->client"]
 TransportName = Literal["stdio", "http"]
@@ -100,6 +106,7 @@ class TraceRecorder:
         self._lock = threading.Lock()
         self._seq = 0
         self._listeners: list[Callable[[TraceRecord], None]] = []
+        self._chain = Chain()  # slice 4b: prev_hash/hash on every record
         # (direction, request id) -> (method, protocol version), so a response
         # can say which request it answers and which version it was sent under.
         self._requests_by_id: dict[tuple[str, Any], tuple[str | None, str | None]] = {}
@@ -153,10 +160,11 @@ class TraceRecorder:
         with self._lock:
             self._seq += 1
             record["seq"] = self._seq
+            self._chain.seal(record)
             self._buffer.append(record)
             if self.file_path is not None:
                 with self.file_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
             listeners = list(self._listeners)
         for listener in listeners:
             listener(record)

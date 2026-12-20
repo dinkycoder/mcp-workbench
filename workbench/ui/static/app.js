@@ -473,12 +473,48 @@ function renderScenario(data) {
     scn.pendingId = null;
     document.title = "MCP Workbench";
   }
+  $("scn-signing").textContent = data.approval_key
+    ? `Your decision is signed with the operator console's Ed25519 key ${data.approval_key}, together with a hash ` +
+      "of the evidence shown here. J3 checks the signature and refuses anything that does not match."
+    : "";
+  renderIntegrity(data);
   renderModel(data.model);
   const run = [];
   if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
   if (data.run_dir) run.push(`traces in ${data.run_dir}`);
   if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
   $("scn-run").textContent = run.join("; ");
+}
+
+// Slice 4b: the signed approval J3 verified, and each participant's hash-chain check.
+function renderIntegrity(data) {
+  const summary = data.summary || {};
+  const checks = summary.trace_verification;
+  const approval = summary.decision && summary.decision.approval;
+  $("scn-integrity").hidden = !checks && !approval;
+  if ($("scn-integrity").hidden) return;
+  $("scn-approval").textContent = approval
+    ? `Decision ${summary.decision.status} by ${summary.decision.decided_by}: signed (${approval.algorithm}, key ` +
+      `${approval.key_fingerprint}) and verified by ${approval.verified_by}. Evidence hash ` +
+      `${approval.evidence_sha256.slice(0, 16)}…`
+    : summary.decision === null ? "No decision was made, so nothing was signed." : "";
+  const list = $("scn-verify");
+  list.replaceChildren();
+  const names = Object.keys(data.roles || {}).filter((r) => r !== "HOST");
+  const order = ["HOST", ...names, "GATEWAY", "PROBE", "MODEL"];
+  for (const who of order) {
+    const result = checks && checks[who];
+    if (!result && !names.includes(who)) continue;
+    const li = el("li");
+    li.append(el("span", "who", who));
+    if (!result) {
+      li.append(el("span", "badge", "no trace"), el("span", "", " made no outgoing calls, so there is nothing to check"));
+    } else {
+      li.append(el("span", "badge " + (result.ok ? "ok" : "error"), result.ok ? "trace verified" : "FAILED"),
+        el("span", "", " " + result.summary));
+    }
+    list.append(li);
+  }
 }
 
 function renderModel(model) {

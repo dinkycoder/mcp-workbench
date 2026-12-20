@@ -19,6 +19,7 @@ from workbench.scenario.driver import SEPARATOR, run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import FALLBACK_BETA, LLMConfig, LLMConfigError, ScriptedSession
 from workbench.scenario.vignette import Host
+from workbench.trace.chain import verify_tree
 
 FAKE_KEY = "test-key-not-a-real-secret"
 
@@ -55,14 +56,16 @@ def test_config_describe_never_contains_the_key(monkeypatch: pytest.MonkeyPatch)
 
 # --- the model loop with the scripted provider --------------------------------
 @pytest.mark.anyio
-async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, str], Path]) -> None:
+async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, str], Path], approval_key) -> None:  # noqa: ANN001
     urls, run_dir = agents
-    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"))
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"),
+                approval_key=approval_key)
     summary = await run_model_vignette(host, LLMConfig(), run_dir / "MODEL" / "transcript.jsonl")
 
     assert summary["driver"] == "model"
     assert summary["nomination"] == "N-1"
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["approval"]["key_fingerprint"] == approval_key.fingerprint
     assert "very likely" in summary["brief"]
     assert [a["mode"] for a in host.approvals] == ["human_on_loop", "human_on_loop", "human_in_loop"]
     # The same agent-to-agent traffic as the scripted storyline.
@@ -73,6 +76,7 @@ async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, 
     assert lines[0]["kind"] == "start"
     assert f"J3{SEPARATOR}decide_engagement" in lines[0]["withheld"]
     assert f"J3{SEPARATOR}decide_engagement" not in lines[0]["tools"]
+    assert verify_tree(run_dir)["MODEL"]["ok"]  # the transcript is hash-chained too
 
 
 @pytest.mark.anyio
