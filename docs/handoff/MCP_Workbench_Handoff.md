@@ -35,7 +35,8 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **66 passed**.
+`python -m pytest` reports **77 passed** (or 74 passed and 3 skipped if the optional model SDKs in
+`requirements-llm.lock` are not installed).
 
 ---
 
@@ -110,6 +111,18 @@ pytest==9.2.0
 python-docx==1.2.0
 ```
 
+Optional, for model-driven scenario runs only (`requirements-llm.lock`, adds 5). Install it only if your
+enterprise model endpoint is reachable and you want a model to drive the scenario; everything else, and the
+offline `scripted` provider, works without it:
+
+```text
+anthropic==2.23.0
+docstring_parser==0.18.0
+jiter==0.21.0
+openai==3.74.1
+sniffio==1.3.1
+```
+
 ### 2.2 Verify the mirror carries every pin
 
 Run these after creating `requirements.lock` and `requirements-dev.lock` (Stage 1):
@@ -130,6 +143,7 @@ python -c "import importlib.metadata as m; print(m.version('mcp'), m.version('ht
 ```
 
 If a single package is missing, `pip download` names it; ask the mirror administrators for that exact version.
+For the optional model SDKs, repeat step 1 with `requirements-llm.lock` (expect 33 packages).
 
 ---
 
@@ -141,6 +155,7 @@ mcp-workbench/
   pyproject.toml
   requirements.lock
   requirements-dev.lock
+  requirements-llm.lock          optional: model SDKs for model-driven scenario runs
   README.md                      (optional for the rebuild)
   workbench/
     __init__.py                  constants: PROTOCOL_VERSION, default host/ports
@@ -170,6 +185,8 @@ mcp-workbench/
       vignette.py                scripted host storyline
       hops.py                    join agent traces into one chain
       processes.py               start/stop the agent processes
+      llm.py                     model adapters: scripted, Anthropic, OpenAI-compatible
+      driver.py                  model-driven run through the same host gate
       runner.py                  background run + decision wait for the UI
       __main__.py                python -m workbench.scenario run|up|serve|world
     ui/
@@ -192,6 +209,8 @@ mcp-workbench/
     test_trace.py
     test_server_status.py
     test_scenario.py
+    fake_llm.py                  local stand-in for a model endpoint (tests only)
+    test_llm.py
     test_ui.py
   traces/                        created at run time, gitignored
 ```
@@ -451,11 +470,13 @@ Expected output ends with: `52 passed in N.NNs`
 ```text
 STAGE 8 - Synthetic J2-J6 directorate agents over MCP.
 Goal: five MCP servers (J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans,
-J6 C4 and cyber) that call each other over Streamable HTTP, a scripted host storyline, and a human
-in the loop for the irreversible step. No LLM. Everything synthetic and marked.
+J6 C4 and cyber) that call each other over Streamable HTTP, a host storyline that is either scripted
+or chosen by a model through the same approval gate, and a human in the loop for the irreversible
+step. Everything synthetic and marked.
 Create exactly as in the appendix:
   workbench/scenario/__init__.py, world.py, fusion.py, agents.py, policy.py, vignette.py, hops.py,
-  processes.py, runner.py, __main__.py, and tests/test_scenario.py
+  processes.py, llm.py, driver.py, runner.py, __main__.py, requirements-llm.lock,
+  and tests/test_scenario.py, tests/fake_llm.py, tests/test_llm.py
   (workbench/ui/app.py and static/ already contain the Scenario tab from Stage 6: the UI imports the
   scenario package lazily, so until this stage its /api/scenario routes answer 501.)
 Requirements:
@@ -472,7 +493,16 @@ Requirements:
   "io.github.mcp-workbench/" prefix and read it from ctx.request_context.meta.
 - policy.mode_for(): host policy first; annotations only as fallback; unknown non-read-only tools
   need a human. J3.decide_engagement refuses without a matching humanApproval record in _meta.
-- runner.ScenarioRunner runs the storyline in the UI's task group, pauses at the human-in-the-loop step
+- llm.py: one ModelSession interface (step, add_tool_results) with three providers: scripted (default,
+  offline), anthropic (official anthropic SDK, Messages API, default model claude-opus-5-5, tool_choice
+  left at auto, assistant content passed back unchanged, stop_reason "refusal" checked first, server-side
+  fallbacks on unless a base_url is set) and openai (official openai SDK, chat completions, any
+  OpenAI-compatible base_url). The SDKs are OPTIONAL extras imported only when that provider is used.
+  LLMConfig reads WORKBENCH_LLM_* and flags; it holds the NAME of the key variable, never a key.
+- driver.py: MCP tools/list -> model tools named ROLE__tool; tools the host reserves for a human
+  (decide_engagement) are never offered and are refused if named; every call goes through Host.call;
+  the model side is written to MODEL/transcript.jsonl; any nomination goes to the same human decision.
+- runner.ScenarioRunner runs the storyline (driver "scripted" or "model") in the UI's task group, pauses at the human-in-the-loop step
   until POST /api/scenario/decide, keeps the agents up afterwards, and stops them on Stop or UI exit.
 - NEVER real places, units, adversaries, systems or frequencies.
 ```
@@ -483,7 +513,19 @@ Verify:
 python -m workbench.scenario run --decision approve --approver "exercise operator"
 ```
 
-Then run `python -m pytest`: it ends with `66 passed in N.NNs`.
+Then the model loop, offline (the scripted provider plays the storyline through it; no key, no network):
+
+```powershell
+python -m workbench.scenario run --driver model --decision approve --approver "exercise operator"
+```
+
+It prints `16 tools offered; withheld for a human: J3__decide_engagement`, the same 22 hops, and writes
+`MODEL/transcript.jsonl` in the run directory. With an enterprise endpoint and `requirements-llm.lock`
+installed, add for example `--provider openai --base-url https://<your-endpoint>/v1 --model <name>
+--api-key-env <VARIABLE_NAME>`.
+
+Then run `python -m pytest`: it ends with `77 passed in N.NNs` (74 passed, 3 skipped without the optional
+model SDKs).
 
 Expected scenario output (abridged): H-1 goes from `likely (p=0.74), moderate confidence` to `very likely (p=0.88), high
 confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 APPROVED by exercise operator`;
@@ -501,7 +543,7 @@ stays PENDING and only 21 hops occur.
 | `python -m workbench.server` | `--transport stdio\|http`, `--host`, `--port`, `--path` | `stdio`, `127.0.0.1`, `8765`, `/mcp` |
 | `python -m workbench.client` | `--transport stdio\|http`, `--url`, `--trace`, `--no-trace-file`; subcommands `info`, `tools`, `call NAME [JSON] [--term T]` | `stdio`, `http://127.0.0.1:8765/mcp` |
 | `python -m workbench` | `--host`, `--port`, `--no-browser` | `127.0.0.1`, `8700` |
-| `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`), `up`, `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; seed `7` |
+| `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`; model runs: `--driver scripted\|model`, `--provider scripted\|anthropic\|openai`, `--model`, `--base-url`, `--api-key-env NAME`, `--effort`, `--no-fallbacks`, `--max-turns`), `up`, `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; seed `7` |
 
 Binding to anything but loopback prints a multi-line `WARNING` to stderr (no authentication in week 1).
 
@@ -520,8 +562,8 @@ Binding to anything but loopback prints a multi-line `WARNING` to stderr (no aut
 | `GET /api/trace/export` | | JSON Lines download `mcp-trace.jsonl` |
 | `POST /api/server/start` | `{"port":8765}` | status + `url`; 409 if the port is busy |
 | `POST /api/server/stop` | `{}` | status |
-| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running}`; 501 if the scenario package is absent |
-| `POST /api/scenario/start` | `{"ports":{"J2":8802,...}}` (optional) | snapshot; 409 if a run is in progress or a port is busy |
+| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running, driver, model}` (`model` = the WORKBENCH_LLM_* settings, names only, or `{ok:false,error}`); 501 if the scenario package is absent |
+| `POST /api/scenario/start` | `{"ports":{"J2":8802,...}, "driver":"scripted"\|"model"}` (both optional) | snapshot; 400 for a bad driver or model setting; 409 if a run is in progress or a port is busy |
 | `POST /api/scenario/decide` | `{"decision":"approve"\|"reject"\|"skip","approver":"..."}` | snapshot; 400 without an approver for approve/reject; 409 if nothing is pending |
 | `POST /api/scenario/stop` | `{}` | snapshot; stops the run and the agents |
 
@@ -754,6 +796,22 @@ def http_server_url() -> Iterator[str]:
         yield f"http://127.0.0.1:{port}/mcp"
     finally:
         stop_process(proc)
+
+
+@pytest.fixture
+def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
+    """The five synthetic directorate agents on free ports, with a run directory."""
+    from workbench.scenario import ROLES
+    from workbench.scenario.processes import agent_url, start_agents, stop_agents
+
+    ports = {role: find_free_port() for role in ROLES}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    try:
+        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
+    finally:
+        stop_agents(procs)
 ```
 
 ### `tests/e2e_helpers.py`
@@ -1123,6 +1181,7 @@ async def test_http_clients_share_one_process(http_server_url: str, recorder: Tr
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -1137,7 +1196,6 @@ from tests.conftest import start_process, stop_process
 from workbench.client import connect
 from workbench.netutil import find_free_port
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
-from workbench.scenario.processes import agent_url, start_agents, stop_agents
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -1246,18 +1304,6 @@ def test_policy_is_owned_by_the_host() -> None:
 
 
 # --- agents end to end over Streamable HTTP ----------------------------------------
-@pytest.fixture
-def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
-    ports = {role: find_free_port() for role in ROLES}
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    procs = start_agents("127.0.0.1", ports, 7, run_dir)
-    try:
-        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
-    finally:
-        stop_agents(procs)
-
-
 @pytest.mark.anyio
 async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
     urls, run_dir = agents
@@ -1366,6 +1412,327 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
         stopped = http.post("/api/scenario/stop", json={}).json()
         assert stopped["agents_running"] is False
+
+
+def test_ui_scenario_model_driver(ui_url: str) -> None:
+    """Slice 3 from the UI: the model driver (scripted provider) stops at the same human gate."""
+    ports = {role: find_free_port() for role in ROLES}
+    with httpx2.Client(base_url=ui_url, timeout=60) as http:
+        assert http.post("/api/scenario/start", json={"driver": "oracle"}).status_code == 400
+        snap = http.get("/api/scenario").json()
+        assert snap["model"]["ok"] is True and "api_key" not in json.dumps(snap["model"]).replace("api_key_env", "")
+
+        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model"})
+        assert started.status_code == 200, started.text
+        deadline = time.monotonic() + 60
+        while (snap := http.get("/api/scenario").json())["status"] != "awaiting_decision":
+            assert snap["status"] != "failed", snap["error"]
+            assert time.monotonic() < deadline, "never reached the human decision"
+            time.sleep(0.2)
+        assert snap["driver"] == "model"
+        texts = [e["text"] for e in snap["events"]]
+        assert any("withheld for a human: J3__decide_engagement" in t for t in texts)
+        assert "decide_engagement" not in [h["tool"] for h in snap["hops"]]
+
+        http.post("/api/scenario/decide", json={"decision": "skip", "approver": ""})
+        deadline = time.monotonic() + 30
+        while (snap := http.get("/api/scenario").json())["status"] != "finished":
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        assert snap["summary"]["decision"] is None
+        assert Path(snap["run_dir"], "MODEL", "transcript.jsonl").is_file()
+        http.post("/api/scenario/stop", json={})
+```
+
+### `tests/fake_llm.py`
+
+```python
+"""A local stand-in for a model endpoint, so the real SDKs can be tested offline.
+
+It answers ``POST /v1/messages`` (Anthropic shape) and
+``POST /v1/chat/completions`` (OpenAI shape) with canned replies, in order,
+and records every request (path, headers, JSON body) for the test to inspect.
+It binds to 127.0.0.1 and never contacts anything else.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+
+class FakeLLM:
+    def __init__(self, replies: list[dict[str, Any]]) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict[str, Any]] = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server API
+                length = int(self.headers.get("content-length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                fake.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
+                                      "body": body})
+                reply = fake.replies.pop(0) if fake.replies else {"error": "no more canned replies"}
+                data = json.dumps(reply).encode()
+                self.send_response(500 if "error" in reply else 200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> FakeLLM:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def anthropic_message(content: list[dict[str, Any]], stop_reason: str, **extra: Any) -> dict[str, Any]:
+    return {"id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": content, "stop_reason": stop_reason, "stop_sequence": None,
+            "usage": {"input_tokens": 100, "output_tokens": 20}, **extra}
+
+
+def openai_completion(message: dict[str, Any], finish_reason: str) -> dict[str, Any]:
+    return {"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gateway-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", **message}, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}}
+```
+
+### `tests/test_llm.py`
+
+```python
+"""Slice 3: model-driven runs, offline.
+
+* ``LLMConfig`` reads names and settings, never keys.
+* The scripted provider plays the storyline through the model loop.
+* A model that asks for the human-only tool is refused before anything is sent.
+* The real ``anthropic`` and ``openai`` SDKs talk to a local fake endpoint
+  (``tests/fake_llm.py``), so the wire format is checked without a network.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.fake_llm import FakeLLM, anthropic_message, openai_completion
+from workbench.scenario.driver import SEPARATOR, run_model_vignette
+from workbench.scenario.hops import collect_hops
+from workbench.scenario.llm import FALLBACK_BETA, LLMConfig, LLMConfigError, ScriptedSession
+from workbench.scenario.vignette import Host
+
+FAKE_KEY = "test-key-not-a-real-secret"
+
+
+# --- configuration -------------------------------------------------------------
+def test_config_defaults_to_scripted_and_reads_env() -> None:
+    assert LLMConfig.from_env({}).provider == "scripted"
+    cfg = LLMConfig.from_env({"WORKBENCH_LLM_PROVIDER": "anthropic", "WORKBENCH_LLM_EFFORT": "high"})
+    assert cfg.resolved_model == "claude-opus-5-5"
+    assert cfg.effort == "high"
+    assert cfg.use_fallbacks is True  # Anthropic API: on by default
+    # Behind a gateway, fallbacks are off unless asked for; flags override the environment.
+    gw = LLMConfig.from_env({"WORKBENCH_LLM_PROVIDER": "anthropic"}, base_url="http://gateway.local")
+    assert gw.use_fallbacks is False
+    assert LLMConfig.from_env({"WORKBENCH_LLM_FALLBACKS": "on"}, provider="anthropic", base_url="http://g").use_fallbacks
+
+
+def test_config_rejects_incomplete_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(LLMConfigError, match="needs a model name"):
+        LLMConfig.from_env({}, provider="openai")
+    with pytest.raises(LLMConfigError, match="provider must be"):
+        LLMConfig.from_env({}, provider="other")
+    monkeypatch.delenv("WB_TEST_MISSING_KEY", raising=False)
+    with pytest.raises(LLMConfigError, match="WB_TEST_MISSING_KEY"):
+        LLMConfig.from_env({}, provider="anthropic", api_key_env="WB_TEST_MISSING_KEY")
+
+
+def test_config_describe_never_contains_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WB_TEST_KEY", FAKE_KEY)
+    cfg = LLMConfig.from_env({}, provider="anthropic", api_key_env="WB_TEST_KEY")
+    assert FAKE_KEY not in json.dumps(cfg.describe())
+    assert cfg.describe()["api_key_env"] == "WB_TEST_KEY"
+
+
+# --- the model loop with the scripted provider --------------------------------
+@pytest.mark.anyio
+async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"))
+    summary = await run_model_vignette(host, LLMConfig(), run_dir / "MODEL" / "transcript.jsonl")
+
+    assert summary["driver"] == "model"
+    assert summary["nomination"] == "N-1"
+    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert "very likely" in summary["brief"]
+    assert [a["mode"] for a in host.approvals] == ["human_on_loop", "human_on_loop", "human_in_loop"]
+    # The same agent-to-agent traffic as the scripted storyline.
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
+    assert len(hops) == 22
+    # The transcript records the model side, starting with what it was offered.
+    lines = [json.loads(x) for x in (run_dir / "MODEL" / "transcript.jsonl").read_text().splitlines()]
+    assert lines[0]["kind"] == "start"
+    assert f"J3{SEPARATOR}decide_engagement" in lines[0]["withheld"]
+    assert f"J3{SEPARATOR}decide_engagement" not in lines[0]["tools"]
+
+
+@pytest.mark.anyio
+async def test_model_cannot_call_the_human_only_tool(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    plan = [
+        [("J3__decide_engagement", {"nomination_id": "N-1", "decision": "approve", "approver": "the model"})],
+        "I could not decide; a human must.",
+    ]
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "should not be asked"))
+    summary = await run_model_vignette(host, LLMConfig(), None, session_factory=lambda *_: ScriptedSession(plan))
+
+    assert summary["tool_calls"] == [{"tool": "J3__decide_engagement", "arguments": {
+        "nomination_id": "N-1", "decision": "approve", "approver": "the model"}, "is_error": True}]
+    assert summary["nomination"] is None and summary["decision"] is None
+    # Nothing reached J3: no tools/call to decide_engagement anywhere in the traces.
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
+    assert not [h for h in hops if h["tool"] == "decide_engagement"]
+
+
+@pytest.mark.anyio
+async def test_turn_limit_stops_the_loop(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    plan = [[("J6__list_links", {})]] * 5
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: None)
+    summary = await run_model_vignette(host, LLMConfig(max_turns=2), None,
+                                       session_factory=lambda *_: ScriptedSession(list(plan)))
+    assert summary["stop"] == "turn_limit"
+    assert summary["turns"] == 2
+
+
+# --- the real SDKs against a local fake endpoint ------------------------------
+@pytest.mark.anyio
+async def test_anthropic_adapter_round_trip(agents: tuple[dict[str, str], Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    urls, run_dir = agents
+    monkeypatch.setenv("WB_TEST_KEY", FAKE_KEY)
+    replies = [
+        anthropic_message([
+            {"type": "thinking", "thinking": "", "signature": "sig-abc"},
+            {"type": "text", "text": "Asking J2 first."},
+            {"type": "tool_use", "id": "toolu_1", "name": "J2__all_source_assessment", "input": {"hypothesis_id": "H-1"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "J3__decide_engagement",
+             "input": {"nomination_id": "N-1", "decision": "approve", "approver": "model"}},
+        ], "tool_use"),
+        anthropic_message([{"type": "text", "text": "H-1 is likely, moderate confidence. Not nominating yet."}], "end_turn"),
+    ]
+    with FakeLLM(replies) as fake:
+        config = LLMConfig.from_env({}, provider="anthropic", base_url=fake.url, api_key_env="WB_TEST_KEY",
+                                    effort="high", fallbacks=True)
+        host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: None)
+        transcript = run_dir / "MODEL" / "transcript.jsonl"
+        summary = await run_model_vignette(host, config, transcript)
+
+    assert summary["brief"].startswith("H-1 is likely")
+    first, second = fake.requests
+    assert first["path"].startswith("/v1/messages")
+    # The key goes in a header (which one depends on the SDK version), nowhere else.
+    assert FAKE_KEY in (first["headers"].get("x-api-key", ""), first["headers"].get("authorization", "").removeprefix("Bearer "))
+    assert FALLBACK_BETA in first["headers"].get("anthropic-beta", "")
+    body = first["body"]
+    assert body["model"] == "claude-opus-5-5" and body["fallbacks"] == "default"
+    assert body["output_config"] == {"effort": "high"}
+    assert "tool_choice" not in body and "thinking" not in body
+    names = {t["name"] for t in body["tools"]}
+    assert "J2__all_source_assessment" in names and "J3__decide_engagement" not in names
+    assert all(set(t) == {"name", "description", "input_schema"} for t in body["tools"])
+    # The assistant turn goes back unchanged (thinking block and signature included),
+    # then one user turn with a result per tool_use id.
+    assistant, results = second["body"]["messages"][1], second["body"]["messages"][2]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig-abc"}
+    by_id = {r["tool_use_id"]: r for r in results["content"]}
+    assert by_id["toolu_1"]["is_error"] is False and "likelihood" in by_id["toolu_1"]["content"]
+    assert by_id["toolu_2"]["is_error"] is True and "human" in by_id["toolu_2"]["content"]
+    # The key never reaches the transcript or the traces.
+    assert FAKE_KEY not in transcript.read_text()
+    assert not any(FAKE_KEY in p.read_text() for p in run_dir.rglob("*.jsonl"))
+
+
+@pytest.mark.anyio
+async def test_anthropic_refusal_stops_the_run(agents: tuple[dict[str, str], Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    urls, run_dir = agents
+    monkeypatch.setenv("WB_TEST_KEY", FAKE_KEY)
+    replies = [anthropic_message([], "refusal", stop_details={"type": "refusal", "category": None,
+                                                              "explanation": "declined"})]
+    with FakeLLM(replies) as fake:
+        config = LLMConfig.from_env({}, provider="anthropic", base_url=fake.url, api_key_env="WB_TEST_KEY")
+        host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "x"))
+        summary = await run_model_vignette(host, config, None)
+    assert summary["stop"] == "refusal"
+    assert summary["nomination"] is None and summary["decision"] is None
+    assert "fallbacks" not in fake.requests[0]["body"]  # behind a base_url, off by default
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_adapter_round_trip(agents: tuple[dict[str, str], Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("openai")
+    urls, run_dir = agents
+    monkeypatch.setenv("WB_TEST_KEY", FAKE_KEY)
+    replies = [
+        openai_completion({"content": None, "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "J2__all_source_assessment", "arguments": "{\"hypothesis_id\": \"H-1\"}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "J6__list_links", "arguments": "{not json"}},
+        ]}, "tool_calls"),
+        openai_completion({"content": "H-1 is likely with moderate confidence."}, "stop"),
+    ]
+    with FakeLLM(replies) as fake:
+        config = LLMConfig.from_env({}, provider="openai", base_url=f"{fake.url}/v1", model="gateway-model",
+                                    api_key_env="WB_TEST_KEY")
+        host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: None)
+        summary = await run_model_vignette(host, config, None)
+
+    assert summary["brief"] == "H-1 is likely with moderate confidence."
+    first, second = fake.requests
+    assert first["path"] == "/v1/chat/completions"
+    assert first["headers"]["authorization"] == f"Bearer {FAKE_KEY}"
+    assert first["body"]["model"] == "gateway-model"
+    assert first["body"]["messages"][0]["role"] == "system"
+    tool = first["body"]["tools"][0]
+    assert tool["type"] == "function" and set(tool["function"]) == {"name", "description", "parameters"}
+    msgs = second["body"]["messages"]
+    assert msgs[2]["role"] == "assistant" and [c["id"] for c in msgs[2]["tool_calls"]] == ["call_1", "call_2"]
+    tool_msgs = {m["tool_call_id"]: m["content"] for m in msgs[3:]}
+    assert "likelihood" in tool_msgs["call_1"]
+    assert tool_msgs["call_2"].startswith("ERROR:") and "not valid JSON" in tool_msgs["call_2"]
+
+
+def test_tool_schemas_offered_to_models_hide_the_mcp_context(agents: tuple[dict[str, str], Path]) -> None:
+    import anyio
+
+    from workbench.scenario.driver import model_tools
+
+    urls, run_dir = agents
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: None)
+    specs, route, withheld = anyio.run(model_tools, host)
+    assert withheld == ["J3__decide_engagement"]
+    for spec in specs:
+        assert spec.input_schema["type"] == "object"
+        assert "ctx" not in spec.input_schema.get("properties", {})
+        assert spec.description.startswith(f"[{route[spec.name][0]}:")
+    assert route["J2__retask_asset"] == ("J2", "retask_asset")
 ```
 
 ### `tests/test_ui.py`
@@ -1493,6 +1860,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Model-driven scenario runs (slice 3). Install the one your enterprise endpoint
+# speaks; neither is needed for anything else. See README "Model-driven runs".
+anthropic = ["anthropic==2.23.0"]
+openai = ["openai==3.74.1"]
+llm = ["anthropic==2.23.0", "openai==3.74.1"]
 # Test and documentation tooling. Never needed to run the workbench itself.
 dev = [
     "pytest==9.2.0",
@@ -1570,6 +1942,22 @@ pluggy==1.7.0
 Pygments==2.21.0
 pytest==9.2.0
 python-docx==1.2.0
+```
+
+### `requirements-llm.lock`
+
+```text
+# MCP Workbench - exact pins for model-driven scenario runs (slice 3). Optional.
+# Not needed for the workbench, the scripted scenario, or the scripted model provider.
+# Generated from a clean venv: requirements.lock, then anthropic==2.23.0 and openai==3.74.1.
+# Both SDKs reuse httpx2, anyio and pydantic from the mcp install; these are the only additions.
+# Install:  python -m pip install -r requirements-llm.lock
+-r requirements.lock
+anthropic==2.23.0
+docstring_parser==0.18.0
+jiter==0.21.0
+openai==3.74.1
+sniffio==1.3.1
 ```
 
 ### `workbench/__init__.py`
@@ -3722,9 +4110,9 @@ Correlation: the caller puts a correlation ID and its own name in ``_meta``
 call it makes, so the trace files of all five agents can be joined into one
 chain of hops.
 
-Slice 1 agents are scripted, not model-driven: their reasoning is plain Python
-so the whole scenario runs with no LLM. Slice 3 swaps in a model for the
-reasoning while keeping exactly these tools.
+Each agent's own reasoning is plain Python, so every answer is reproducible.
+In slice 3 a model can choose which of these tools the host calls
+(``driver.py``); the tools themselves, and what they return, do not change.
 """
 
 from __future__ import annotations
@@ -4292,6 +4680,13 @@ class Host:
         assert product["marking"] == MARKING, "every product must carry the synthetic marking"
         return dict(product["data"])
 
+    async def list_tools(self, role: str) -> list[Any]:
+        """``tools/list`` on one directorate (also caches its annotations for the gate)."""
+        async with connect("http", self.recorder, url=self.urls[role]) as client:
+            listed = await client.list_tools()
+        self._annotations[role] = {t.name: t.annotations for t in listed.tools}
+        return list(listed.tools)
+
     def mode_of(self, role: str, tool: str) -> str:
         """The approval mode the host applies to ``role``'s ``tool``."""
         return mode_for(tool, self._annotations.get(role, {}).get(tool))[0]
@@ -4361,6 +4756,13 @@ async def run_vignette(host: Host) -> dict[str, Any]:
     say(f"   {nom['id']} status {nom['status']}")
 
     say("7. Human IN the loop")
+    await human_decision(host, nom, summary)
+    return summary
+
+
+async def human_decision(host: Host, nom: dict[str, Any], summary: dict[str, Any]) -> None:
+    """Step 7, shared by the scripted and model-driven runs: only a person decides."""
+    say = host.say
     choice = host.decider(nom)
     if inspect.isawaitable(choice):
         choice = await choice
@@ -4368,7 +4770,7 @@ async def run_vignette(host: Host) -> dict[str, Any]:
         say("   No human decision available. Nomination stays PENDING; nothing happens (fail safe).")
         summary["decision"] = None
         host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", "outcome": "no decision; not called"})
-        return summary
+        return
     decision, approver = choice
     record = {"approver": approver, "decision": decision, "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
     host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", **record})
@@ -4377,7 +4779,6 @@ async def run_vignette(host: Host) -> dict[str, Any]:
                              extra_meta={APPROVAL_KEY: record})
     summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
     say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
-    return summary
 
 
 def describe_nomination(nom: dict[str, Any]) -> str:
@@ -4548,6 +4949,658 @@ def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
             proc.kill()
 ```
 
+### `workbench/scenario/llm.py`
+
+```python
+"""Model adapters: one small interface over three ways to get a "next move".
+
+Slice 3 lets a language model, not a script, choose which directorate tools to
+call. Enterprise networks expose models in different ways, so the workbench
+speaks to three providers through one interface:
+
+``scripted``
+    No model at all. A fixed plan that walks the same storyline as slice 1.
+    It needs no network and no key, so it is the default and what the tests
+    use. It is also the clearest way to see the loop's shape.
+
+``anthropic``
+    The Anthropic Messages API through the official ``anthropic`` SDK
+    (optional extra: ``pip install .[anthropic]``). The default model is
+    ``claude-opus-5-5``; a gateway can serve another name via ``--model``.
+
+``openai``
+    Any OpenAI-compatible chat-completions endpoint through the official
+    ``openai`` SDK (optional extra: ``pip install .[openai]``). Many enterprise
+    gateways (and self-hosted model servers) speak this shape; point
+    ``--base-url`` at yours and name the model it serves.
+
+Every provider runs the same tool loop (see ``driver.py``)::
+
+    model sees: system prompt, task, tool list
+    repeat:
+        model answers with text and/or tool calls
+        the HOST runs each call through its approval gate and returns results
+    until the model stops calling tools
+
+The two wire formats differ in the details, which is why the adapters exist:
+
+=================  ==================================  ==================================
+                   Anthropic Messages                   OpenAI-compatible chat
+=================  ==================================  ==================================
+tool definition    ``{name, description, input_schema}``  ``{type: function, function: {...}}``
+tool call          ``tool_use`` content block            ``message.tool_calls[]`` (JSON string)
+tool result        ``tool_result`` block in a user turn  a ``role: tool`` message
+"stop, I refuse"   ``stop_reason == "refusal"``          ``message.refusal``
+=================  ==================================  ==================================
+
+Keys: an adapter reads its key from an environment variable you name
+(``--api-key-env``), never from a flag, a file in the repo or the trace. With
+no variable named, each SDK falls back to its own default resolution
+(``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY``, or a signed-in profile).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+PROVIDERS = ("scripted", "anthropic", "openai")
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+DEFAULT_MAX_TOKENS = 16000
+# Server-side refusal fallbacks (Anthropic API): if the model declines a turn on
+# policy grounds, the API re-runs it on a fallback model inside the same call.
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+Stop = Literal["tool_use", "end", "refusal", "max_tokens"]
+
+
+class LLMConfigError(ValueError):
+    """The model configuration is incomplete or the SDK is not installed."""
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """A tool the model may call: name, description and JSON Schema for its input."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """One tool call the model asked for. ``arguments`` is None if they did not parse."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] | None
+    raw_arguments: str = ""
+
+
+@dataclass
+class ModelTurn:
+    """What the model said this turn, normalised across providers."""
+
+    stop: Stop
+    text: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # fallbacks, refusal category, usage
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+class ModelSession(Protocol):
+    """A conversation with one model. The driver calls ``step`` until it ends."""
+
+    label: str
+
+    async def step(self) -> ModelTurn: ...
+
+    def add_tool_results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
+        """Give the model the outcome of each call: (call, text, is_error)."""
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """Which model to use and how to reach it. Holds a key's *name*, never a key."""
+
+    provider: str = "scripted"
+    model: str | None = None
+    base_url: str | None = None
+    api_key_env: str | None = None
+    effort: str | None = "medium"  # Anthropic output_config.effort; "none" omits it
+    fallbacks: bool | None = None  # None: on for the Anthropic API, off behind a gateway
+    max_turns: int = 16
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None, **overrides: Any) -> LLMConfig:
+        """Read ``WORKBENCH_LLM_*`` variables, then apply non-None overrides (CLI flags)."""
+        env = dict(os.environ if env is None else env)
+        fallbacks_env = env.get("WORKBENCH_LLM_FALLBACKS", "").strip().lower()
+        values: dict[str, Any] = {
+            "provider": env.get("WORKBENCH_LLM_PROVIDER") or "scripted",
+            "model": env.get("WORKBENCH_LLM_MODEL") or None,
+            "base_url": env.get("WORKBENCH_LLM_BASE_URL") or None,
+            "api_key_env": env.get("WORKBENCH_LLM_API_KEY_ENV") or None,
+            "effort": env.get("WORKBENCH_LLM_EFFORT") or "medium",
+            "fallbacks": {"on": True, "default": True, "off": False}.get(fallbacks_env),
+            "max_turns": int(env.get("WORKBENCH_LLM_MAX_TURNS") or 16),
+        }
+        values.update({k: v for k, v in overrides.items() if v is not None})
+        config = cls(**values)
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        if self.provider not in PROVIDERS:
+            raise LLMConfigError(f"provider must be one of {', '.join(PROVIDERS)}, not {self.provider!r}")
+        if self.provider == "openai" and not self.model:
+            raise LLMConfigError("The openai provider needs a model name (--model or WORKBENCH_LLM_MODEL): "
+                                 "use the name your gateway serves.")
+        if self.api_key_env and not os.environ.get(self.api_key_env):
+            raise LLMConfigError(f"The environment variable {self.api_key_env} (named by --api-key-env) is not set.")
+        if self.max_turns < 1:
+            raise LLMConfigError("max_turns must be at least 1")
+
+    def check_sdk(self) -> None:
+        """Fail early, before any agent starts, if the provider's SDK is not installed."""
+        if self.provider in ("anthropic", "openai") and importlib.util.find_spec(self.provider) is None:
+            raise LLMConfigError(f"The {self.provider} provider needs the optional extra: pip install .[{self.provider}] "
+                                 "(or pip install -r requirements-llm.lock from your package mirror)")
+
+    @property
+    def resolved_model(self) -> str:
+        if self.provider == "anthropic":
+            return self.model or DEFAULT_ANTHROPIC_MODEL
+        return self.model or "scripted-storyline"
+
+    @property
+    def use_fallbacks(self) -> bool:
+        """Server-side fallbacks are an Anthropic API feature; a gateway may not offer them."""
+        if self.provider != "anthropic":
+            return False
+        return self.fallbacks if self.fallbacks is not None else self.base_url is None
+
+    def describe(self) -> dict[str, Any]:
+        """Safe to show and log: no key, only the name of the variable that holds it."""
+        return {
+            "provider": self.provider,
+            "model": self.resolved_model,
+            "base_url": self.base_url,
+            "api_key_env": self.api_key_env,
+            "effort": self.effort if self.provider == "anthropic" else None,
+            "fallbacks": self.use_fallbacks,
+            "max_turns": self.max_turns,
+        }
+
+
+def _key(config: LLMConfig) -> str | None:
+    return os.environ[config.api_key_env] if config.api_key_env else None
+
+
+def _tool_text(text_parts: list[str]) -> str:
+    return "\n".join(t for t in text_parts if t).strip()
+
+
+# --------------------------------------------------------------------------
+# Anthropic Messages API
+# --------------------------------------------------------------------------
+class AnthropicSession:
+    """A tool-use conversation over the Anthropic Messages API."""
+
+    def __init__(self, config: LLMConfig, system: str, task: str, tools: list[ToolSpec], client: Any = None) -> None:
+        if client is None:
+            try:
+                import anthropic
+            except ImportError as exc:
+                raise LLMConfigError("The anthropic provider needs the optional extra: pip install .[anthropic]") from exc
+            kwargs: dict[str, Any] = {}
+            if config.base_url:
+                kwargs["base_url"] = config.base_url
+            if (key := _key(config)) is not None:
+                kwargs["api_key"] = key
+            client = anthropic.AsyncAnthropic(**kwargs)
+        self.client = client
+        self.config = config
+        self.label = f"anthropic:{config.resolved_model}"
+        self.system = system
+        self.tools = [{"name": t.name, "description": t.description, "input_schema": t.input_schema} for t in tools]
+        self.messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
+
+    async def step(self) -> ModelTurn:
+        request: dict[str, Any] = {
+            "model": self.config.resolved_model,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+            "system": self.system,
+            "tools": self.tools,  # tool_choice stays "auto": the model decides
+            "messages": self.messages,
+        }
+        # Thinking is left to the model's default (adaptive on current Claude
+        # models); effort is the knob for how hard it thinks.
+        if self.config.effort and self.config.effort != "none":
+            request["output_config"] = {"effort": self.config.effort}
+        if self.config.use_fallbacks:
+            response = await self.client.beta.messages.create(betas=[FALLBACK_BETA], fallbacks="default", **request)
+        else:
+            response = await self.client.messages.create(**request)
+
+        notes: list[str] = []
+        for block in response.content:
+            if block.type == "fallback":
+                notes.append(f"fallback: {block.from_.model} declined, {block.to.model} continued")
+        usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+
+        # Check the stop reason before reading the content.
+        if response.stop_reason == "refusal":
+            details = getattr(response, "stop_details", None)
+            category = getattr(details, "category", None) if details else None
+            notes.append(f"refusal (category: {category or 'unspecified'})")
+            return ModelTurn(stop="refusal", text=_tool_text([b.text for b in response.content if b.type == "text"]),
+                             notes=notes, usage=usage)
+
+        # Pass the assistant content back unchanged (thinking blocks included):
+        # the next request must carry exactly what the model produced.
+        self.messages.append({"role": "assistant", "content": response.content})
+        text = _tool_text([b.text for b in response.content if b.type == "text"])
+        calls = [ToolCall(b.id, b.name, dict(b.input), json.dumps(b.input)) for b in response.content if b.type == "tool_use"]
+        if response.stop_reason == "max_tokens":
+            return ModelTurn(stop="max_tokens", text=text, notes=notes, usage=usage)
+        return ModelTurn(stop="tool_use" if calls else "end", text=text, tool_calls=calls, notes=notes, usage=usage)
+
+    def add_tool_results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
+        # All results for one turn go back together, in one user message.
+        self.messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": is_error}
+            for call, text, is_error in results
+        ]})
+
+
+# --------------------------------------------------------------------------
+# OpenAI-compatible chat completions
+# --------------------------------------------------------------------------
+class OpenAISession:
+    """A tool-use conversation over an OpenAI-compatible chat-completions endpoint."""
+
+    def __init__(self, config: LLMConfig, system: str, task: str, tools: list[ToolSpec], client: Any = None) -> None:
+        if client is None:
+            try:
+                import openai
+            except ImportError as exc:
+                raise LLMConfigError("The openai provider needs the optional extra: pip install .[openai]") from exc
+            kwargs: dict[str, Any] = {}
+            if config.base_url:
+                kwargs["base_url"] = config.base_url
+            if (key := _key(config)) is not None:
+                kwargs["api_key"] = key
+            client = openai.AsyncOpenAI(**kwargs)
+        self.client = client
+        self.config = config
+        self.label = f"openai:{config.resolved_model}"
+        self.tools = [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                                         "parameters": t.input_schema}} for t in tools]
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
+
+    async def step(self) -> ModelTurn:
+        response = await self.client.chat.completions.create(
+            model=self.config.resolved_model, messages=self.messages, tools=self.tools)
+        choice = response.choices[0]
+        message = choice.message
+        usage = {}
+        if response.usage is not None:
+            usage = {"input_tokens": response.usage.prompt_tokens, "output_tokens": response.usage.completion_tokens}
+        if getattr(message, "refusal", None):
+            return ModelTurn(stop="refusal", text=message.refusal, notes=["refusal"], usage=usage)
+
+        calls: list[ToolCall] = []
+        for tc in message.tool_calls or []:
+            raw = tc.function.arguments or "{}"
+            try:
+                parsed = json.loads(raw)
+                args = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                args = None
+            calls.append(ToolCall(tc.id, tc.function.name, args, raw))
+        # Rebuild the assistant message with only standard fields, so a strict
+        # gateway does not reject provider-specific extras on the next request.
+        assistant: dict[str, Any] = {"role": "assistant", "content": message.content}
+        if calls:
+            assistant["tool_calls"] = [{"id": c.id, "type": "function",
+                                        "function": {"name": c.name, "arguments": c.raw_arguments}} for c in calls]
+        self.messages.append(assistant)
+        text = (message.content or "").strip()
+        if choice.finish_reason == "length":
+            return ModelTurn(stop="max_tokens", text=text, usage=usage)
+        return ModelTurn(stop="tool_use" if calls else "end", text=text, tool_calls=calls, usage=usage)
+
+    def add_tool_results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
+        for call, text, is_error in results:
+            self.messages.append({"role": "tool", "tool_call_id": call.id,
+                                  "content": f"ERROR: {text}" if is_error else text})
+
+
+# --------------------------------------------------------------------------
+# Scripted: no model, a fixed plan (offline default and test double)
+# --------------------------------------------------------------------------
+# A plan step is either a list of (tool, arguments) to call in one turn, or a
+# string: the final answer. Arguments may be a function of the results so far.
+PlanStep = list[tuple[str, dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]]]] | str
+
+
+class ScriptedSession:
+    """Plays a fixed plan through the same loop a real model uses."""
+
+    def __init__(self, plan: list[PlanStep], label: str = "scripted:storyline") -> None:
+        self.plan = list(plan)
+        self.label = label
+        self.results: dict[str, Any] = {}  # tool name -> last parsed result (or error text)
+        self._n = 0
+
+    async def step(self) -> ModelTurn:
+        if not self.plan:
+            return ModelTurn(stop="end", text="(plan complete)")
+        item = self.plan.pop(0)
+        if isinstance(item, str):
+            return ModelTurn(stop="end", text=item)
+        calls = []
+        for name, args in item:
+            self._n += 1
+            resolved = args(self.results) if callable(args) else args
+            calls.append(ToolCall(f"call-{self._n}", name, resolved, json.dumps(resolved)))
+        return ModelTurn(stop="tool_use", tool_calls=calls)
+
+    def add_tool_results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
+        for call, text, is_error in results:
+            try:
+                self.results[call.name] = text if is_error else json.loads(text)
+            except json.JSONDecodeError:
+                self.results[call.name] = text
+
+
+def open_session(config: LLMConfig, system: str, task: str, tools: list[ToolSpec],
+                 scripted_plan: list[PlanStep] | None = None) -> ModelSession:
+    """Create the session for ``config.provider``."""
+    if config.provider == "anthropic":
+        return AnthropicSession(config, system, task, tools)
+    if config.provider == "openai":
+        return OpenAISession(config, system, task, tools)
+    if scripted_plan is None:
+        raise LLMConfigError("The scripted provider needs a plan.")
+    return ScriptedSession(scripted_plan)
+```
+
+### `workbench/scenario/driver.py`
+
+```python
+"""Slice 3: a model, not a script, chooses which directorate tools to call.
+
+The scripted storyline (``vignette.py``) hard-codes the order of calls. Here
+the host hands a model the directorates' tools and a task, and the model
+decides what to call, in what order, and when it has enough. Everything else
+stays the same, on purpose:
+
+* Every call still goes through ``Host.call``: the same approval gate, the
+  same correlation id, the same traces and swimlanes.
+* The model never sees tools the host policy reserves for a human
+  (``decide_engagement``). If it names one anyway, the driver refuses before
+  anything is sent, and the host gate would refuse too (defence in depth).
+* Human-on-the-loop tools (retasking, nominating) proceed and the operator is
+  told, exactly as in the scripted run.
+* After the model stops, if it nominated a target, the same human decision
+  step as the scripted run follows. The model cannot skip it.
+
+How MCP tools become model tools
+--------------------------------
+An MCP ``tools/list`` gives each tool a name, a description and a JSON Schema
+for its arguments. That is exactly what a model API wants, so the driver
+copies them across. Two adjustments: the name is prefixed with the
+directorate (``J2__all_source_assessment``), because five agents expose tools
+and the model must say whose tool it means; and the description starts with
+the directorate's role, so the model knows who it is asking.
+
+The model's side of the conversation (its text, its tool calls, refusals,
+token usage) is written to ``MODEL/transcript.jsonl`` in the run directory,
+next to the MCP traces. API keys never appear there.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from workbench.scenario import MARKING, ROLES
+from workbench.scenario.llm import (
+    LLMConfig, ModelSession, ModelTurn, PlanStep, ScriptedSession, ToolCall, ToolSpec, open_session,
+)
+from workbench.scenario.vignette import Host, ToolFailed, human_decision
+
+SEPARATOR = "__"
+MAX_RESULT_CHARS = 12000  # keep one tool result from flooding the model's context
+
+SYSTEM_PROMPT = f"""You are a staff assistant working for the operations watch officer in a \
+synthetic exercise headquarters. Every name, place, unit and report is fictional ({MARKING}).
+
+You reach five directorate agents through tools named ROLE{SEPARATOR}tool:
+{chr(10).join(f"- {role}: {desc}" for role, desc in ROLES.items())}
+
+How to work:
+- Base every judgement on what the tools return. Quote the likelihood words and confidence \
+levels exactly as J2 gives them; do not invent your own numbers.
+- If confidence is lower than the decision needs, find out why (feed quality, stale or \
+contradicting reports, collection gaps) and whether collection could close the gap.
+- Some actions are shown to the human operator as you take them (retasking an asset, \
+nominating a target). Take them only when the evidence supports it and say why.
+- You cannot decide on engagement. A human decides after you finish. Never claim that \
+anything has been engaged or approved.
+- When you are done, stop calling tools and write a short brief for the watch officer."""
+
+TASK = """Answer PIR-1 for the watch officer: is there a Redland forward logistics node at NAI-04 \
+(hypothesis H-1)?
+
+1. Get J2's all-source assessment and understand what limits its confidence.
+2. If collection could raise confidence, act on J2's recommendation.
+3. Gather the staff estimates J3 needs for NAI-04 (J2, J4 and J5).
+4. If the plan's decision-point conditions are met, nominate NAI-04 for engagement through J3 \
+with a one-sentence rationale. If they are not met, do not nominate; say what is missing.
+
+Finish with a brief of at most eight lines: the assessment (likelihood, confidence), what \
+changed it, the staff estimates in one line each, and what you nominated or why not."""
+
+
+def _scripted_plan() -> list[PlanStep]:
+    """The slice 1 storyline, played through the model loop. Offline, no key.
+
+    The final brief is computed from the results by ``_ScriptedWithBrief``.
+    """
+
+    def retask(results: dict[str, Any]) -> dict[str, Any]:
+        gaps = results.get("J2__assess_collection_gaps", {})
+        rec = next((r for r in gaps.get("recommendations", []) if r.get("to_nai") == "NAI-04"), None)
+        if rec is None:
+            return {"asset_id": "UAS-2", "nai_id": "NAI-04", "reason": "close the NAI-04 imagery gap"}
+        return {"asset_id": rec["asset"], "nai_id": "NAI-04", "reason": rec["why"]}
+
+    return [
+        [("J2__list_requirements", {}), ("J2__all_source_assessment", {"hypothesis_id": "H-1"})],
+        [("J2__assess_collection_gaps", {"pir_id": "PIR-1"})],
+        [("J2__retask_asset", retask)],
+        [("J2__all_source_assessment", {"hypothesis_id": "H-1"})],
+        [("J3__request_staff_estimates", {"nai_id": "NAI-04"})],
+        [("J3__nominate_for_engagement", {
+            "nai_id": "NAI-04",
+            "rationale": "H-1 very likely with high confidence after fresh imagery; DP-2 conditions met.",
+        })],
+    ]
+
+
+class _Transcript:
+    """Append-only JSONL record of the model side of the conversation."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, record: dict[str, Any]) -> None:
+        if not self.path:
+            return
+        record = {"ts": datetime.now(UTC).isoformat(timespec="milliseconds"), "marking": MARKING, **record}
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, default=str) + "\n")
+
+
+async def model_tools(host: Host) -> tuple[list[ToolSpec], dict[str, tuple[str, str]], list[str]]:
+    """Turn every directorate's ``tools/list`` into model tools.
+
+    Returns the specs, a map from model tool name to (role, MCP tool name), and
+    the names withheld because the host reserves them for a human.
+    """
+    specs: list[ToolSpec] = []
+    route: dict[str, tuple[str, str]] = {}
+    withheld: list[str] = []
+    for role in ROLES:
+        for tool in await host.list_tools(role):
+            name = f"{role}{SEPARATOR}{tool.name}"
+            if host.mode_of(role, tool.name) == "human_in_loop":
+                withheld.append(name)
+                continue
+            schema = dict(tool.input_schema or {"type": "object", "properties": {}})
+            schema.setdefault("type", "object")
+            specs.append(ToolSpec(name, f"[{role}: {ROLES[role]}] {tool.description or ''}".strip(), schema))
+            route[name] = (role, tool.name)
+    return specs, route, withheld
+
+
+async def run_model_vignette(host: Host, config: LLMConfig, transcript_path: Path | None = None,
+                             session_factory: Callable[[str, str, list[ToolSpec]], ModelSession] | None = None,
+                             ) -> dict[str, Any]:
+    """Let a model work the H-1 question, then hand any nomination to a human."""
+    say = host.say
+    transcript = _Transcript(transcript_path)
+    summary: dict[str, Any] = {"correlation_id": host.correlation_id, "marking": MARKING,
+                               "driver": "model", "model": config.describe()}
+
+    specs, route, withheld = await model_tools(host)
+    if session_factory is not None:
+        session = session_factory(SYSTEM_PROMPT, TASK, specs)
+    elif config.provider == "scripted":
+        session = _ScriptedWithBrief()
+    else:
+        session = open_session(config, SYSTEM_PROMPT, TASK, specs)
+    say(f"Model-driven run: {session.label}. {len(specs)} tools offered; "
+        f"withheld for a human: {', '.join(withheld) or 'none'}.")
+    transcript.write({"kind": "start", "model": config.describe(), "session": session.label,
+                      "tools": [s.name for s in specs], "withheld": withheld,
+                      "system": SYSTEM_PROMPT, "task": TASK})
+
+    nomination: dict[str, Any] | None = None
+    calls_made: list[dict[str, Any]] = []
+    final_text = ""
+    turns = 0
+    stop = "end"
+    while turns < config.max_turns:
+        turns += 1
+        turn = await session.step()
+        stop = turn.stop
+        transcript.write({"kind": "model_turn", "turn": turns, "stop": turn.stop, "text": turn.text,
+                          "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in turn.tool_calls],
+                          "notes": turn.notes, "usage": turn.usage})
+        for note in turn.notes:
+            say(f"   [model] {note}")
+        if turn.text:
+            final_text = turn.text
+            if turn.tool_calls:  # thinking aloud between calls
+                say(f"   [model] {turn.text}")
+        if turn.stop != "tool_use":
+            break
+
+        results: list[tuple[ToolCall, str, bool]] = []
+        for call in turn.tool_calls:
+            text, is_error, data = await _run_call(host, route, withheld, call)
+            results.append((call, text, is_error))
+            calls_made.append({"tool": call.name, "arguments": call.arguments, "is_error": is_error})
+            transcript.write({"kind": "tool_result", "turn": turns, "id": call.id, "name": call.name,
+                              "is_error": is_error, "chars": len(text),
+                              "text": text if is_error else None})
+            if not is_error and call.name == f"J3{SEPARATOR}nominate_for_engagement":
+                nomination = data
+        session.add_tool_results(results)
+    else:
+        say(f"   [model] Stopped after {config.max_turns} turns (the turn limit).")
+        stop = "turn_limit"
+
+    summary.update({"turns": turns, "stop": stop, "tool_calls": calls_made, "brief": final_text})
+    if stop == "refusal":
+        say("   [model] The model declined to continue. Nothing further happens.")
+    if final_text:
+        say("Model brief:")
+        for line in final_text.splitlines():
+            if line.strip():
+                say(f"   {line.rstrip()}")
+
+    if nomination is None:
+        say("No nomination was made, so there is nothing for a human to decide.")
+        summary["nomination"] = None
+        summary["decision"] = None
+        return summary
+
+    summary["nomination"] = nomination["id"]
+    say("Human IN the loop (the model has stopped; only a person can decide)")
+    await human_decision(host, nomination, summary)
+    return summary
+
+
+async def _run_call(host: Host, route: dict[str, tuple[str, str]], withheld: list[str],
+                    call: ToolCall) -> tuple[str, bool, dict[str, Any] | None]:
+    """Run one model tool call through the host. Returns (text for the model, is_error, data)."""
+    if call.name in withheld:
+        host.say(f"   [model] asked for {call.name}: refused, a human decides that.")
+        return f"{call.name} is reserved for a human decision and is not available to you.", True, None
+    if call.name not in route:
+        return f"Unknown tool {call.name}.", True, None
+    if call.arguments is None:
+        return f"The arguments for {call.name} were not valid JSON: {call.raw_arguments[:200]}", True, None
+    role, tool = route[call.name]
+    host.say(f"   [model] -> {role}.{tool} {json.dumps(call.arguments)}")
+    try:
+        data = await host.call(role, tool, call.arguments)
+    except ToolFailed as exc:
+        host.say(f"   {exc}")
+        return str(exc), True, None
+    text = json.dumps(data)
+    if len(text) > MAX_RESULT_CHARS:
+        text = text[:MAX_RESULT_CHARS] + " ... [truncated by the host]"
+    return text, False, data
+
+
+class _ScriptedWithBrief:
+    """The scripted plan plus a final brief computed from the results."""
+
+    def __init__(self) -> None:
+        self._inner = ScriptedSession(_scripted_plan())
+        self.label = self._inner.label
+
+    async def step(self) -> ModelTurn:
+        if not self._inner.plan:
+            res = self._inner.results
+            a = res.get("J2__all_source_assessment", {}).get("assessment", {})
+            nom = res.get("J3__nominate_for_engagement")
+            nom_line = (f"Nominated NAI-04 ({nom['id']}); it awaits a human decision."
+                        if isinstance(nom, dict) else "No nomination: J3's conditions were not met.")
+            return ModelTurn(stop="end", text=(
+                f"H-1 assessment: {a.get('likelihood', '?')} (p={a.get('probability', '?')}), "
+                f"{a.get('confidence', '?')} confidence.\n{nom_line}"))
+        return await self._inner.step()
+
+    def add_tool_results(self, results: list[tuple[ToolCall, str, bool]]) -> None:
+        self._inner.add_tool_results(results)
+```
+
 ### `workbench/scenario/runner.py`
 
 ```python
@@ -4559,7 +5612,9 @@ runner:
 
 * starts the five directorate agents (in a worker thread, since that waits
   on ports),
-* runs the scripted storyline as a background task,
+* runs the storyline as a background task: scripted, or model-driven
+  (slice 3; the model settings come from ``WORKBENCH_LLM_*`` variables in
+  the UI's environment, never from the browser),
 * pauses at the human-in-the-loop step until the browser sends a decision
   (or the operator chooses to leave the nomination pending),
 * exposes a snapshot (status, narrative, live hops, the pending nomination)
@@ -4583,7 +5638,9 @@ import anyio.abc
 from workbench import DEFAULT_HOST
 from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
 from workbench.scenario.processes import AgentStartError, agent_url, start_agents, stop_agents
+from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
+from workbench.scenario.llm import LLMConfig, LLMConfigError
 from workbench.scenario.policy import mode_for
 from workbench.scenario.vignette import Choice, Host, run_vignette
 
@@ -4612,6 +5669,8 @@ class ScenarioRunner:
         self.run_dir: Path | None = None
         self.urls: dict[str, str] = {}
         self.host: Host | None = None
+        self.driver = "scripted"
+        self.config: LLMConfig | None = None
         self._decided = anyio.Event()
         self._choice: Choice = None
 
@@ -4632,6 +5691,8 @@ class ScenarioRunner:
             "decision": self.decision,
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
+            "driver": self.driver,
+            "model": model_settings(),
         }
 
     def hops(self) -> list[dict[str, Any]]:
@@ -4644,12 +5705,19 @@ class ScenarioRunner:
         return hops
 
     async def start(self, task_group: anyio.abc.TaskGroup, ports: dict[str, int] | None = None,
-                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST) -> None:
+                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted") -> None:
         if self.status in ("starting", "running", "awaiting_decision"):
             raise RuntimeError("A scenario run is already in progress. Stop it first.")
+        if driver not in ("scripted", "model"):
+            raise ValueError("driver must be scripted or model")
+        # Check the model settings before starting anything (raises LLMConfigError).
+        config = LLMConfig.from_env() if driver == "model" else None
+        if config is not None:
+            config.check_sdk()
         await self.stop(final_status="idle")
         ports = {**DEFAULT_PORTS, **(ports or {})}
         self._reset()
+        self.driver, self.config = driver, config
         self.status = "starting"
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = self.trace_root / stamp
@@ -4712,7 +5780,12 @@ class ScenarioRunner:
         with anyio.CancelScope() as scope:
             self._scope = scope
             try:
-                self.summary = await run_vignette(self.host)
+                if self.config is None:
+                    self.summary = await run_vignette(self.host)
+                else:
+                    assert self.run_dir is not None
+                    self.summary = await run_model_vignette(self.host, self.config,
+                                                            self.run_dir / "MODEL" / "transcript.jsonl")
                 self.summary["approvals"] = self.host.approvals
                 self.status = "finished"
                 self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
@@ -4722,6 +5795,14 @@ class ScenarioRunner:
         if scope.cancelled_caught and self.status not in ("finished", "failed"):
             self.status = "stopped"
             self.say("Run stopped.")
+
+
+def model_settings() -> dict[str, Any]:
+    """The model the UI would use, from its environment. Names only, never a key."""
+    try:
+        return {"ok": True, **LLMConfig.from_env().describe()}
+    except (LLMConfigError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def mode_label(mode: str) -> str:
@@ -4740,6 +5821,10 @@ Commands::
 
     python -m workbench.scenario run                # start J2-J6, run the storyline, stop them
     python -m workbench.scenario run --decision reject --approver "Watch officer"
+    python -m workbench.scenario run --driver model                     # scripted plan, model loop
+    python -m workbench.scenario run --driver model --provider anthropic
+    python -m workbench.scenario run --driver model --provider openai \
+        --base-url https://llm.example.internal/v1 --model your-model --api-key-env LLM_KEY
     python -m workbench.scenario up                 # start J2-J6 and keep them running (Ctrl+C)
     python -m workbench.scenario serve --role J2    # one agent (used by run/up)
     python -m workbench.scenario world              # print the synthetic world as JSON
@@ -4762,7 +5847,9 @@ import anyio
 from workbench import DEFAULT_HOST, DEFAULT_MCP_PATH
 from workbench.netutil import warn_if_exposed
 from workbench.scenario import DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops, render_hops
+from workbench.scenario.llm import DEFAULT_ANTHROPIC_MODEL, PROVIDERS, LLMConfig, LLMConfigError
 from workbench.scenario.processes import AgentStartError, agent_url, parse_ports, start_agents, stop_agents
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
 from workbench.scenario.world import build_world
@@ -4814,6 +5901,18 @@ def make_decider(args: argparse.Namespace):
 
 def cmd_run(args: argparse.Namespace) -> None:
     ports = parse_ports(args.ports)
+    config = None
+    if args.driver == "model":
+        try:
+            config = LLMConfig.from_env(provider=args.provider, model=args.model, base_url=args.base_url,
+                                        api_key_env=args.api_key_env, effort=args.effort,
+                                        fallbacks=False if args.no_fallbacks else None, max_turns=args.max_turns)
+            config.check_sdk()
+        except LLMConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Model: {json.dumps(config.describe())}")
+        if config.use_fallbacks:
+            print("Server-side refusal fallbacks are on (--no-fallbacks turns them off).")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = (Path(args.trace_root) if args.trace_root else Path.cwd() / "traces" / "scenario") / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -4822,7 +5921,10 @@ def cmd_run(args: argparse.Namespace) -> None:
     procs = start_agents(args.host, ports, args.seed, run_dir)
     try:
         host = Host(urls, run_dir / "HOST", print, make_decider(args))
-        summary = anyio.run(run_vignette, host)
+        if config is None:
+            summary = anyio.run(run_vignette, host)
+        else:
+            summary = anyio.run(run_model_vignette, host, config, run_dir / "MODEL" / "transcript.jsonl")
     finally:
         stop_agents(procs)
     hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
@@ -4850,6 +5952,16 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--decision", choices=["approve", "reject"], help="Human decision, for unattended runs.")
     run.add_argument("--approver", default="exercise operator", help="Who made the --decision.")
     run.add_argument("--trace-root", help="Where run directories go (default traces/scenario).")
+    model = run.add_argument_group("model-driven runs (slice 3); defaults come from WORKBENCH_LLM_* variables")
+    model.add_argument("--driver", choices=["scripted", "model"], default="scripted",
+                       help="scripted: the fixed storyline. model: a model chooses the tool calls.")
+    model.add_argument("--provider", choices=list(PROVIDERS), help="scripted (offline, default), anthropic or openai.")
+    model.add_argument("--model", help=f"Model name (anthropic default {DEFAULT_ANTHROPIC_MODEL}; required for openai).")
+    model.add_argument("--base-url", help="Your enterprise endpoint or gateway (the only extra host contacted).")
+    model.add_argument("--api-key-env", help="NAME of the environment variable that holds the key (never the key).")
+    model.add_argument("--effort", help="Anthropic effort: low, medium (default), high, xhigh, max, or none to omit.")
+    model.add_argument("--no-fallbacks", action="store_true", help="Turn off Anthropic server-side refusal fallbacks.")
+    model.add_argument("--max-turns", type=int, help="Most model turns before the host stops the loop (default 16).")
     run.set_defaults(func=cmd_run)
 
     up = sub.add_parser("up", help="Start all agents and keep them running.")
@@ -4907,7 +6019,7 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
     GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
-    POST /api/scenario/start    {"ports": {"J2": 8802, ...}}  (optional) start the agents and the storyline
+    POST /api/scenario/start    {"ports": {...}, "driver": "scripted"|"model"}  (both optional) start the run
     POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
     POST /api/scenario/stop     stop the run and the agents
 
@@ -5224,11 +6336,16 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             ports = {role: int(port) for role, port in raw.items()}
             if not all(1 <= p <= 65535 for p in ports.values()):
                 raise ValueError("ports must be between 1 and 65535")
+            driver = body.get("driver") or "scripted"
+            if driver not in ("scripted", "model"):
+                raise ValueError("driver must be scripted or model")
         except (ValueError, TypeError) as exc:
             return _error(str(exc))
         assert state.task_group is not None
         try:
-            await runner.start(state.task_group, ports)
+            await runner.start(state.task_group, ports, driver=driver)
+        except ValueError as exc:  # includes a bad model configuration
+            return _error(str(exc))
         except RuntimeError as exc:
             return _error(str(exc), 409)
         return JSONResponse(runner.snapshot())
@@ -5421,10 +6538,16 @@ def main(argv: list[str] | None = None) -> None:
       <h2 id="scn-h">Directorate agents talking over MCP</h2>
       <p class="hint">
         J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans and J6 C4 and cyber each run
-        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents are scripted
-        (no LLM), and the theater, units and mission names are fictional. This page is the operator console (HOST):
+        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents' own reasoning is
+        plain Python, and the theater, units and mission names are fictional. This page is the operator console (HOST):
         it applies the approval policy and stops for you at the irreversible step.
       </p>
+      <fieldset class="driver">
+        <legend>Who chooses the calls</legend>
+        <label><input type="radio" name="scn-driver" value="scripted" checked> Scripted storyline</label>
+        <label><input type="radio" name="scn-driver" value="model"> A model, through the same approval gate</label>
+        <p id="scn-model" class="hint"></p>
+      </fieldset>
       <div class="row">
         <button id="scn-start" type="button">Start scenario</button>
         <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>
@@ -5623,6 +6746,11 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .events li { margin: .15rem 0; white-space: pre-wrap; }
 .events li { padding-left: 1.2rem; }
 .events li.step { font-weight: 700; margin-top: .5rem; padding-left: 0; }
+
+/* Scenario: driver choice */
+fieldset.driver { border: 1px solid var(--border); border-radius: 6px; padding: .4rem .8rem; margin: .6rem 0; }
+fieldset.driver label { display: inline-flex; gap: .35rem; align-items: center; margin-right: 1.2rem; font-weight: normal; }
+fieldset.driver .hint { margin: .3rem 0 0; }
 ```
 
 ### `workbench/ui/static/app.js`
@@ -6027,11 +7155,16 @@ function renderHops(hops) {
 }
 
 function renderEvents(events) {
+  // A poll that was already in flight can return events we have shown; skip them.
+  const fresh = events.filter((e) => e.seq > scn.lastEvent);
   const list = $("scn-events");
-  for (const event of events) {
+  for (const event of fresh) {
     list.append(el("li", /^\d+\. /.test(event.text) ? "step" : "", event.text.trim()));
   }
-  if (events.length) list.scrollTop = list.scrollHeight;
+  if (fresh.length) {
+    scn.lastEvent = fresh[fresh.length - 1].seq;
+    list.scrollTop = list.scrollHeight;
+  }
 }
 
 function listBlock(title, items) {
@@ -6077,7 +7210,6 @@ function renderScenario(data) {
   $("scn-stop").disabled = !data.agents_running && !ACTIVE.has(data.status);
   if (data.error) setScnMessage(data.error, true);
   renderEvents(data.events || []);
-  if (data.events && data.events.length) scn.lastEvent = data.last_event;
   renderHops(data.hops || []);
 
   const waiting = data.status === "awaiting_decision" && data.pending;
@@ -6094,11 +7226,27 @@ function renderScenario(data) {
     scn.pendingId = null;
     document.title = "MCP Workbench";
   }
+  renderModel(data.model);
   const run = [];
   if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
   if (data.run_dir) run.push(`traces in ${data.run_dir}`);
   if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
   $("scn-run").textContent = run.join("; ");
+}
+
+function renderModel(model) {
+  const el = $("scn-model");
+  if (!model) { el.textContent = ""; return; }
+  if (!model.ok) {
+    el.textContent = `Model settings (WORKBENCH_LLM_* where the UI runs): ${model.error}`;
+    return;
+  }
+  const parts = [`provider ${model.provider}`, `model ${model.model}`];
+  if (model.base_url) parts.push(`endpoint ${model.base_url}`);
+  if (model.api_key_env) parts.push(`key from ${model.api_key_env}`);
+  if (model.fallbacks) parts.push("refusal fallbacks on");
+  el.textContent = `Model settings (WORKBENCH_LLM_* where the UI runs): ${parts.join(", ")}. ` +
+    (model.provider === "scripted" ? "The scripted provider replays the storyline through the model loop, offline." : "");
 }
 
 async function pollScenario() {
@@ -6118,7 +7266,8 @@ $("scn-start").addEventListener("click", async () => {
   scn.hopCount = 0;
   $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
   try {
-    renderScenario(await api("/api/scenario/start", {}));
+    const driver = document.querySelector('input[name="scn-driver"]:checked').value;
+    renderScenario(await api("/api/scenario/start", { driver }));
     setScnMessage("");
   } catch (e) {
     setScnMessage(e.message, true);
@@ -6241,6 +7390,8 @@ TEST_FILES = [
     "tests/test_trace.py",
     "tests/test_server_status.py",
     "tests/test_scenario.py",
+    "tests/fake_llm.py",
+    "tests/test_llm.py",
     "tests/test_ui.py",
 ]
 
@@ -6249,6 +7400,7 @@ APPENDIX_FILES = [
     "pyproject.toml",
     "requirements.lock",
     "requirements-dev.lock",
+    "requirements-llm.lock",
     "workbench/__init__.py",
     "workbench/__main__.py",
     "workbench/netutil.py",
@@ -6272,6 +7424,8 @@ APPENDIX_FILES = [
     "workbench/scenario/vignette.py",
     "workbench/scenario/hops.py",
     "workbench/scenario/processes.py",
+    "workbench/scenario/llm.py",
+    "workbench/scenario/driver.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
@@ -6670,8 +7824,9 @@ $env:PYTHONIOENCODING = "utf-8"
 python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
+python -m pip install -r requirements-llm.lock  # optional: model-driven scenario runs (slice 3)
 
-python -m pytest                                # 66 tests, about 20 seconds
+python -m pytest                                # 77 tests, about 30 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -6875,8 +8030,9 @@ your environment; that is a reason to be careful what any stdio tool returns.)
 In August 2026 DIA's chief AI officer described a combatant command where a collection-management agent
 talks to operations and fires (J3), contested logistics (J4), plans (J5) and C4/cyber (J6) agents, with a
 human *in* the loop for irreversible actions and *on* the loop elsewhere. `workbench.scenario` builds that,
-in miniature, on MCP. Slice 1 runs with **no LLM**: each agent's reasoning is plain, scripted Python, so
-every message is reproducible and you can watch the protocol.
+in miniature, on MCP. Each agent's own reasoning is plain Python, so every message is reproducible and you can
+watch the protocol. Who decides *which* calls to make is your choice: a fixed storyline, or a language model
+working through the same approval gate (see *Model-driven runs* below).
 
 **In the browser:** run `python -m workbench`, open the **Scenario** tab and press **Start scenario**. The page
 draws one swimlane per participant (HOST, J2-J6) and one arrow per `tools/call` as it happens, with the host's
@@ -6953,8 +8109,74 @@ human (fail safe). J3 also refuses `decide_engagement` unless the request's `_me
 human approval record. With no person available, the nomination simply stays pending. The decision is
 recorded and nothing else happens: no effects are simulated.
 
+### Model-driven runs (slice 3)
+
+In the scripted run the order of calls is fixed. In a model-driven run the host gives a model the
+directorates' tools and a task (answer PIR-1, act on J2's collection advice if it helps, gather the staff
+estimates, nominate only if the plan's conditions are met) and the **model chooses** what to call and when it
+is done. Everything around it stays the same: every call goes through the same host gate, carries the same
+correlation ID and appears in the same swimlanes.
+
+```powershell
+python -m workbench.scenario run --driver model                          # scripted provider: offline, no key
+python -m workbench.scenario run --driver model --provider anthropic     # Anthropic Messages API
+python -m workbench.scenario run --driver model --provider openai --base-url https://llm.example.internal/v1 `
+    --model <name-your-gateway-serves> --api-key-env ENTERPRISE_LLM_KEY  # any OpenAI-compatible endpoint
+```
+
+In the browser, choose **A model, through the same approval gate** on the Scenario tab. The UI reads the
+model settings from `WORKBENCH_LLM_*` variables in the environment it was started from (shown on the tab);
+nothing about the model or its key ever comes from the browser.
+
+| Setting | Flag | Environment variable | Default |
+|---|---|---|---|
+| Provider | `--provider` | `WORKBENCH_LLM_PROVIDER` | `scripted` |
+| Model | `--model` | `WORKBENCH_LLM_MODEL` | `claude-opus-5-5` for `anthropic`; required for `openai` |
+| Endpoint | `--base-url` | `WORKBENCH_LLM_BASE_URL` | the provider's public API |
+| Key | `--api-key-env NAME` | `WORKBENCH_LLM_API_KEY_ENV` | the SDK's own lookup (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`) |
+| Effort (Anthropic) | `--effort` | `WORKBENCH_LLM_EFFORT` | `medium`; `none` leaves it out for gateways that reject it |
+| Refusal fallbacks (Anthropic) | `--no-fallbacks` | `WORKBENCH_LLM_FALLBACKS=on/off` | on for the Anthropic API, off behind a `--base-url` |
+| Turn limit | `--max-turns` | `WORKBENCH_LLM_MAX_TURNS` | 16 |
+
+**Keys.** You name the *variable* that holds the key; the key itself is never a flag, never in a file in the
+repository, and never written to a trace or transcript (the tests check this). On the Anthropic API,
+**server-side refusal fallbacks** are on by default: if the model declines a turn on policy grounds, the API
+retries it on a fallback model inside the same call, and the transcript notes it. A gateway may not support
+the beta, so they are off whenever you set `--base-url`; `WORKBENCH_LLM_FALLBACKS=on` turns them back on.
+
+**The guardrails hold with a model in charge:**
+
+* Tools the host reserves for a human (`decide_engagement`) are **never offered** to the model. If a model
+  names one anyway, the host refuses before anything is sent, and the host gate and J3 would refuse too.
+* Retasking and nominating still run with the operator notified (*on* the loop).
+* When the model stops, any nomination goes to **the same human decision** as the scripted run. With no
+  nomination there is nothing to decide; a refusal or the turn limit simply ends the run.
+
+**How MCP tools become model tools** (`workbench/scenario/driver.py`): `tools/list` already gives a name,
+a description and a JSON Schema, which is what a model API wants. The host prefixes the name with the
+directorate (`J2__all_source_assessment`) and the description with its role. The two wire formats then differ
+only in the envelope (`workbench/scenario/llm.py`):
+
+| | Anthropic Messages | OpenAI-compatible chat |
+|---|---|---|
+| Tool definition | `{name, description, input_schema}` | `{type: "function", function: {name, description, parameters}}` |
+| Model asks for a call | `tool_use` content block | `message.tool_calls[]`, arguments as a JSON string |
+| Host returns the result | `tool_result` block (`tool_use_id`, `is_error`) in a user turn | a `role: "tool"` message (`tool_call_id`) |
+| Model declines | `stop_reason: "refusal"` | `message.refusal` |
+
+The `scripted` provider replays the storyline through this same loop with no model and no network, so you can
+learn the loop's shape (and run the tests) anywhere. The model's side of the conversation (its text, tool
+calls, stop reasons, token usage, refusals and fallbacks) goes to `MODEL/transcript.jsonl` in the run
+directory, next to the MCP traces.
+
+**Network:** a model-driven run contacts exactly one extra host, the model endpoint you configure. The
+scripted provider contacts none.
+
+### Run directory
+
 Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
-each agent's log, `hops.txt` and `summary.json` (assessments, approvals, decision and who made it).
+each agent's log, `hops.txt`, `summary.json` (assessments, approvals, decision and who made it) and, for a
+model-driven run, `MODEL/transcript.jsonl`.
 
 Before you take this into a secure network, have your security officer review it. It is fictional and
 uses only public doctrine terms, but it does depict a notional staff workflow.
@@ -6967,9 +8189,11 @@ uses only public doctrine terms, but it does depict a notional staff workflow.
 |---|---|---|
 | Runtime | `mcp==2.4.0` and its 27 transitive pins in `requirements.lock` | The SDK already brings Starlette, Uvicorn, httpx2, anyio and pydantic, which the UI and trace reuse. **No other runtime dependency was added.** |
 | Dev only | `pytest`, `python-docx`, `fpdf2` (+ pins in `requirements-dev.lock`) | Tests and the hand-off document build. `colorama` is pulled in by pytest on Windows only. |
+| Optional: model-driven runs | `anthropic==2.23.0`, `openai==3.74.1` (+ `jiter`, `sniffio`, `docstring_parser` in `requirements-llm.lock`; extras `.[anthropic]`, `.[openai]`, `.[llm]`) | Only for `--driver model` with a real model. The official SDKs handle authentication, retries, timeouts and response types for each API; hand-writing those HTTP calls would be more code to review and get wrong. Both reuse the `httpx2`, `anyio` and `pydantic` that `mcp` already installs, so they add five packages. Install only the one your enterprise endpoint speaks. Everything else, including the scripted provider and the tests that need no SDK, works without them. |
 
 Everything was resolved for CPython 3.12 on `win_amd64` and Linux x86_64 (binary wheels exist for both).
-At run time the only network traffic is to the MCP endpoint you configure; the UI opens your local browser.
+At run time the only network traffic is to the MCP endpoint you configure (and, for a model-driven run, the
+model endpoint you configure); the UI opens your local browser.
 
 ## Project layout
 
@@ -6978,11 +8202,12 @@ workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
+            llm.py  driver.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_scenario.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -7028,21 +8253,17 @@ format. Older VS Code builds in the enclave may only understand the second form.
 }
 ```
 
-**Scenario slices.** Slice 1 (scripted agents and the command line) and slice 2 (the Scenario tab with
-live swimlanes and the decision panel) are done. Slice 3: model-driven agents through the week-3
-adapter, choosing their own tools inside the same host policy. Slice 4: an identity per agent and a gateway
+**Scenario slices.** Slice 1 (scripted agents and the command line), slice 2 (the Scenario tab with
+live swimlanes and the decision panel) and slice 3 (a model choosing the calls through the same host policy,
+with Anthropic and OpenAI-compatible adapters) are done. Slice 4: an identity per agent and a gateway
 that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
 human approvals and a tamper-evident trace.
 
-**Week 3: an agent loop with a model toggle.** A host-side loop: `tools/list` → give the tools to a model →
-run each tool call with `tools/call` → return results → repeat. One thin adapter per provider translates the MCP tool shape:
-
-| | Tool definition | Model asks for a call | Host returns the result |
-|---|---|---|---|
-| Claude Messages API (`claude-haiku-5-5`) | `{name, description, input_schema}` (MCP `inputSchema` as-is) | `tool_use` content block `{id, name, input}` | `tool_result` block `{tool_use_id, content, is_error}` in the next user message |
-| OpenAI tool calling (small model) | `{type: "function", function: {name, description, parameters}}` | `tool_calls[]` with JSON-string `arguments` | a `role: "tool"` message with `tool_call_id` |
-
-The enterprise LLM endpoint will be the only extra network host, configured explicitly.
+**Week 3: an agent loop with a model toggle, for any server.** The scenario's slice 3 already contains the
+loop (`tools/list` → give the tools to a model → run each call with `tools/call` → return the results →
+repeat) and both adapters (`workbench/scenario/llm.py`, `driver.py`; the wire formats are compared in
+*Model-driven runs* above). Week 3 brings them to the plain workbench: point a model at any MCP server from the
+UI and watch each model turn beside the protocol trace. The model endpoint stays the only extra network host.
 
 **Week 4: resources and prompts.** Add `@mcp.resource()` (e.g. `glossary://terms/{term}`) and `@mcp.prompt()`
 (e.g. "quiz me on MCP"), and watch `resources/read` (with `Mcp-Name` = the URI) and `prompts/get`.

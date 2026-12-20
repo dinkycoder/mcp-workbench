@@ -18,9 +18,9 @@ Correlation: the caller puts a correlation ID and its own name in ``_meta``
 call it makes, so the trace files of all five agents can be joined into one
 chain of hops.
 
-Slice 1 agents are scripted, not model-driven: their reasoning is plain Python
-so the whole scenario runs with no LLM. Slice 3 swaps in a model for the
-reasoning while keeping exactly these tools.
+Each agent's own reasoning is plain Python, so every answer is reproducible.
+In slice 3 a model can choose which of these tools the host calls
+(``driver.py``); the tools themselves, and what they return, do not change.
 """
 
 from __future__ import annotations

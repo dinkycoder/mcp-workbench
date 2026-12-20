@@ -41,6 +41,8 @@ TEST_FILES = [
     "tests/test_trace.py",
     "tests/test_server_status.py",
     "tests/test_scenario.py",
+    "tests/fake_llm.py",
+    "tests/test_llm.py",
     "tests/test_ui.py",
 ]
 
@@ -49,6 +51,7 @@ APPENDIX_FILES = [
     "pyproject.toml",
     "requirements.lock",
     "requirements-dev.lock",
+    "requirements-llm.lock",
     "workbench/__init__.py",
     "workbench/__main__.py",
     "workbench/netutil.py",
@@ -72,6 +75,8 @@ APPENDIX_FILES = [
     "workbench/scenario/vignette.py",
     "workbench/scenario/hops.py",
     "workbench/scenario/processes.py",
+    "workbench/scenario/llm.py",
+    "workbench/scenario/driver.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
