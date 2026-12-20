@@ -445,7 +445,7 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
         nom["decided_by"] = approver
         nom["decided_at"] = record.get("decided_at")
         return _product("J3", "engagement decision record", ctx, {
-            **nom, "effects": "None. Notional exercise: the decision is recorded and nothing else happens.",
+            **nom, "effects": "none (notional exercise: the decision is recorded and nothing else happens).",
         })
 
     return mcp

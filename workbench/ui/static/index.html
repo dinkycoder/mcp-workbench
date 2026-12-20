@@ -12,10 +12,14 @@
   <header class="topbar">
     <h1>MCP Workbench</h1>
     <p class="tagline">Watch the Model Context Protocol on the wire.</p>
+    <div role="tablist" aria-label="Views" class="tabs">
+      <button type="button" role="tab" id="tab-workbench" aria-controls="panel-workbench" aria-selected="true">Workbench</button>
+      <button type="button" role="tab" id="tab-scenario" aria-controls="panel-scenario" aria-selected="false" tabindex="-1">Scenario <span id="tab-alert" class="badge error" hidden>decision</span></button>
+    </div>
     <div id="status" class="status" role="status" aria-live="polite">Not connected</div>
   </header>
 
-  <main class="layout">
+  <main class="layout" id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench">
     <section class="column" aria-label="Client">
       <!-- 1. Connection: choose a transport, then Connect. -->
       <section class="panel" aria-labelledby="conn-h">
@@ -93,6 +97,63 @@
       <ol id="trace-list" class="trace-list" tabindex="-1" aria-live="off"></ol>
       <p id="trace-empty" class="hint">No messages yet. Connect to see <code>server/discover</code>.</p>
     </section>
+  </main>
+
+  <!-- Scenario: synthetic J2-J6 directorate agents talking to each other over MCP. -->
+  <main id="panel-scenario" class="scenario" role="tabpanel" aria-labelledby="tab-scenario" hidden>
+    <div class="marking" role="note">SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY</div>
+
+    <section class="panel" aria-labelledby="scn-h">
+      <h2 id="scn-h">Directorate agents talking over MCP</h2>
+      <p class="hint">
+        J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans and J6 C4 and cyber each run
+        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents are scripted
+        (no LLM), and the theater, units and mission names are fictional. This page is the operator console (HOST):
+        it applies the approval policy and stops for you at the irreversible step.
+      </p>
+      <div class="row">
+        <button id="scn-start" type="button">Start scenario</button>
+        <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>
+        <span id="scn-status" class="status" role="status" aria-live="polite">Idle</span>
+      </div>
+      <p id="scn-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <section id="scn-decision" class="panel decision" aria-labelledby="scn-decision-h" hidden>
+      <h2 id="scn-decision-h" tabindex="-1">Human in the loop: your decision is required</h2>
+      <div id="scn-nomination"></div>
+      <label for="scn-approver">Your name or role (recorded with the decision)</label>
+      <input id="scn-approver" type="text" autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button id="scn-approve" type="button">Approve</button>
+        <button id="scn-reject" type="button">Reject</button>
+        <button id="scn-skip" type="button" class="secondary">Leave pending</button>
+      </div>
+      <p class="hint">Only the decision and your name are recorded; no effects are simulated. Leave pending: nothing happens.</p>
+      <p id="scn-decision-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <div class="scenario-grid">
+      <section class="panel" aria-labelledby="lanes-h">
+        <h2 id="lanes-h">Agent-to-agent hops</h2>
+        <p class="legend">
+          One row per <code>tools/call</code>, oldest first: the arrow runs from the caller's lane to the agent it called.
+          Rows from HOST show the host's approval policy: <span class="badge mode-on">human on the loop</span>
+          <span class="badge mode-in">human in the loop</span>; unmarked HOST calls run automatically (read-only).
+        </p>
+        <div id="lanes" class="lanes">
+          <div class="lane-head" aria-hidden="true"></div>
+        </div>
+        <p id="lanes-empty" class="hint">No hops yet. Start the scenario.</p>
+      </section>
+      <section class="panel" aria-labelledby="story-h">
+        <h2 id="story-h">Narrative</h2>
+        <ol id="scn-events" class="events"></ol>
+        <p id="scn-run" class="hint"></p>
+      </section>
+    </div>
+
+    <div class="marking" role="note">SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY</div>
   </main>
 
   <script src="/static/app.js"></script>

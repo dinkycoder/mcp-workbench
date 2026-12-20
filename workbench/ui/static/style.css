@@ -18,6 +18,8 @@
   background: var(--bg);
 }
 * { box-sizing: border-box; }
+/* Component display rules must never defeat the hidden attribute. */
+[hidden] { display: none !important; }
 body { margin: 0; }
 code, pre, kbd, textarea, input[type="url"] { font-family: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace; }
 code { background: var(--code-bg); padding: 0 .25em; border-radius: 3px; }
@@ -89,3 +91,55 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .trace-body h4 { margin: .4rem 0 .2rem; font-size: .8rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
 .headers { font-family: ui-monospace, Consolas, monospace; font-size: .8rem; background: var(--code-bg); padding: .5rem; border-radius: 5px; margin: 0; overflow-x: auto; }
 .headers .mcp { color: var(--out); font-weight: 700; }
+
+/* ---------- tabs ---------- */
+.tabs { display: flex; gap: .25rem; }
+.tabs [role="tab"] { background: #fff; color: var(--accent); padding: .3rem .8rem; }
+.tabs [role="tab"][aria-selected="true"] { background: var(--accent); color: var(--accent-text); }
+
+/* ---------- scenario ---------- */
+.scenario { padding: 1rem; display: flex; flex-direction: column; gap: 1rem; }
+/* Marking banner: green is the conventional colour for UNCLASSIFIED. */
+.marking { background: #007a33; color: #fff; text-align: center; font-weight: 700; letter-spacing: .04em; padding: .3rem; border-radius: 4px; font-size: .9rem; }
+.scenario-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); gap: 1rem; align-items: start; }
+@media (max-width: 1100px) { .scenario-grid { grid-template-columns: 1fr; } }
+.status.wait { background: #fff4d6; color: #7a5200; }
+
+.decision { border: 2px solid #b26a00; }
+.decision h2 { color: #7a5200; }
+.decision h3 { margin: .8rem 0 .3rem; }
+.decision ul { margin: .2rem 0; padding-left: 1.2rem; }
+.decision table { border-collapse: collapse; font-size: .88rem; margin: .3rem 0; }
+.decision th, .decision td { border: 1px solid var(--border); padding: .2rem .5rem; text-align: left; }
+.decision td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.decision input[type="text"] { width: min(100%, 24rem); padding: .45rem .5rem; border: 1px solid var(--border); border-radius: 5px; font: inherit; }
+.assessment { font-size: 1.05rem; font-weight: 600; }
+
+/* Swimlanes: column 1 is the hop number, then one lane per participant. */
+.lanes { --lanes: 6; display: flex; flex-direction: column; font-size: .85rem; }
+.lane-head, .hop { display: grid; grid-template-columns: 2.4rem repeat(var(--lanes), minmax(0, 1fr)); align-items: center; }
+.lane-head { position: sticky; top: 0; background: var(--panel); border-bottom: 2px solid var(--border); font-weight: 700; z-index: 1; }
+.lane-head span { text-align: center; padding: .3rem 0; }
+.hop { min-height: 2rem; border-bottom: 1px solid #eef0f4; }
+.hop .num { grid-row: 1; grid-column: 1; color: var(--muted); font-variant-numeric: tabular-nums; }
+.hop .lane { grid-row: 1; height: 100%; border-left: 1px dashed #dde1e8; }
+.hop .bar { grid-row: 1; margin: .2rem .3rem; padding: .15rem .4rem; border-radius: 4px; background: #e8eefb; border: 1px solid #b9c8ec; display: flex; align-items: center; gap: .35rem; min-width: 0; z-index: 0; }
+.hop .bar .label { font-family: ui-monospace, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.hop .bar .arrow { font-weight: 700; }
+.hop .bar .arrow { order: 2; margin-left: auto; }
+.hop .bar.rev .arrow { margin-left: 0; order: -1; }
+.hop.from-HOST .bar { background: #eef0f4; border-color: #c9ced8; }
+.hop.from-J2 .bar { background: #e8eefb; border-color: #b9c8ec; }
+.hop.from-J3 .bar { background: #fbeee4; border-color: #ecc8ad; }
+.hop.from-J4 .bar { background: #eaf6ee; border-color: #b6dcc3; }
+.hop.from-J5 .bar { background: #f3ecfa; border-color: #d4c1ea; }
+.hop.error .bar { background: #fbe6e4; border-color: var(--err); }
+.hop.fresh .bar { outline: 2px solid var(--focus); }
+.badge.mode-on { background: #fff4d6; color: #7a5200; }
+.badge.mode-in { background: #fbe6e4; color: var(--err); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.events { list-style: none; margin: 0; padding-left: 0; font-size: .88rem; max-height: 32rem; overflow-y: auto; }
+.events li { margin: .15rem 0; white-space: pre-wrap; }
+.events li { padding-left: 1.2rem; }
+.events li.step { font-weight: 700; margin-top: .5rem; padding-left: 0; }

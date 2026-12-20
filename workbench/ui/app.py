@@ -18,6 +18,10 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     GET  /api/trace/export      the ring buffer as a .jsonl download
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
+    GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
+    POST /api/scenario/start    {"ports": {"J2": 8802, ...}}  (optional) start the agents and the storyline
+    POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
+    POST /api/scenario/stop     stop the run and the agents
 
 No assets are loaded from the network: the page, CSS and JS are served from
 ``workbench/ui/static``.
@@ -121,8 +125,18 @@ class WorkbenchState:
         self.recorder = recorder
         self.connection: LiveConnection | None = None
         self.local_server = LocalServer()
+        self._scenario: Any = None  # ScenarioRunner, created on first use
         self.task_group: anyio.abc.TaskGroup | None = None
         self.lock = anyio.Lock()  # one connect/disconnect at a time
+
+    def scenario(self) -> Any:
+        """The scenario runner. Imported lazily: the core workbench does not
+        depend on the scenario package (it is built later, in its own stage)."""
+        if self._scenario is None:
+            from workbench.scenario.runner import ScenarioRunner
+
+            self._scenario = ScenarioRunner()
+        return self._scenario
 
     def status(self) -> dict[str, Any]:
         conn = self.connection
@@ -177,6 +191,8 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             finally:
                 await state.disconnect()
                 state.local_server.stop()
+                if state._scenario is not None:
+                    await state._scenario.stop()
                 tg.cancel_scope.cancel()
 
     async def index(request: Request) -> Response:
@@ -288,6 +304,71 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
         state.local_server.stop()
         return JSONResponse(state.status())
 
+    def _runner() -> Any:
+        try:
+            return state.scenario()
+        except ImportError:
+            return None
+
+    no_scenario = "The scenario package (workbench.scenario) is not installed."
+
+    async def scenario_state(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            since = int(request.query_params.get("since", "0"))
+        except ValueError:
+            since = 0
+        return JSONResponse(runner.snapshot(since))
+
+    async def scenario_start(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        from workbench.scenario import ROLES
+
+        try:
+            body = await _json_body(request)
+            raw = body.get("ports") or {}
+            if not isinstance(raw, dict) or not set(raw) <= set(ROLES):
+                raise ValueError(f"ports must map {', '.join(ROLES)} to port numbers")
+            ports = {role: int(port) for role, port in raw.items()}
+            if not all(1 <= p <= 65535 for p in ports.values()):
+                raise ValueError("ports must be between 1 and 65535")
+        except (ValueError, TypeError) as exc:
+            return _error(str(exc))
+        assert state.task_group is not None
+        try:
+            await runner.start(state.task_group, ports)
+        except RuntimeError as exc:
+            return _error(str(exc), 409)
+        return JSONResponse(runner.snapshot())
+
+    async def scenario_decide(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            body = await _json_body(request)
+            runner.decide(str(body.get("decision", "")), str(body.get("approver", "")))
+        except ValueError as exc:
+            return _error(str(exc))
+        except RuntimeError as exc:
+            return _error(str(exc), 409)
+        return JSONResponse(runner.snapshot())
+
+    async def scenario_stop(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            await _json_body(request)
+        except ValueError as exc:
+            return _error(str(exc))
+        await runner.stop()
+        return JSONResponse(runner.snapshot())
+
     routes = [
         Route("/", index),
         Route("/api/status", status),
@@ -300,6 +381,10 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
         Route("/api/trace/export", trace_export),
         Route("/api/server/start", server_start, methods=["POST"]),
         Route("/api/server/stop", server_stop, methods=["POST"]),
+        Route("/api/scenario", scenario_state),
+        Route("/api/scenario/start", scenario_start, methods=["POST"]),
+        Route("/api/scenario/decide", scenario_decide, methods=["POST"]),
+        Route("/api/scenario/stop", scenario_stop, methods=["POST"]),
         Mount("/static", app=StaticFiles(directory=STATIC_DIR), name="static"),
     ]
     middleware = []

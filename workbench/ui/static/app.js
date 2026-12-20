@@ -307,6 +307,217 @@ $("expand-all").addEventListener("click", () => {
   $("expand-all").textContent = open ? "Collapse all" : "Expand all";
 });
 
+// ---------- tabs ----------
+const tabs = [$("tab-workbench"), $("tab-scenario")];
+
+function selectTab(tab) {
+  for (const t of tabs) {
+    const selected = t === tab;
+    t.setAttribute("aria-selected", String(selected));
+    t.tabIndex = selected ? 0 : -1;
+    $(t.getAttribute("aria-controls")).hidden = !selected;
+  }
+  tab.focus();
+  if (tab.id === "tab-scenario") pollScenario();
+}
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    event.preventDefault();
+    const next = tabs[(tabs.indexOf(tab) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    selectTab(next);
+  });
+}
+
+// ---------- scenario ----------
+// The Python host runs the storyline; this page polls /api/scenario and shows
+// the narrative, the agent-to-agent hops and, at the end, the decision panel.
+const LANES = ["HOST", "J2", "J3", "J4", "J5", "J6"];
+const scn = { lastEvent: 0, hopCount: 0, status: "idle", pendingId: null, timer: null };
+const ACTIVE = new Set(["starting", "running", "awaiting_decision"]);
+const STATUS_TEXT = {
+  idle: "Idle", starting: "Starting agents...", running: "Running",
+  awaiting_decision: "Waiting for your decision", finished: "Finished", failed: "Failed", stopped: "Stopped",
+};
+
+function setScnMessage(text, isError = false) {
+  $("scn-message").textContent = text;
+  $("scn-message").className = "message" + (isError ? " error" : "");
+}
+
+function buildLaneHead(roles) {
+  const head = document.querySelector("#lanes .lane-head");
+  if (head.childElementCount) return;
+  head.append(el("span", "", "#"));
+  for (const lane of LANES) {
+    const cell = el("span", "", lane);
+    cell.title = roles[lane] || lane;
+    head.append(cell);
+  }
+}
+
+function hopRow(hop, n, fresh) {
+  const from = LANES.indexOf(hop.from);
+  const to = LANES.indexOf(hop.to);
+  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (fresh ? " fresh" : ""));
+  row.setAttribute("role", "listitem");
+  row.append(el("span", "num", String(n)));
+  LANES.forEach((_, i) => {
+    const lane = el("span", "lane");
+    lane.style.gridColumn = String(i + 2);
+    lane.setAttribute("aria-hidden", "true");
+    row.append(lane);
+  });
+  const args = Object.entries(hop.arguments || {})
+    .filter(([k]) => k !== "reason" && k !== "rationale")
+    .map(([k, v]) => `${k}=${v}`).join(", ");
+  const bar = el("span", "bar" + (to < from ? " rev" : ""));
+  bar.style.gridColumn = `${Math.min(from, to) + 2} / ${Math.max(from, to) + 3}`;
+  bar.append(el("span", "sr-only", `Hop ${n}: ${hop.from} calls ${hop.to}: `));
+  bar.append(el("span", "arrow", to < from ? "←" : "→"));
+  bar.append(el("span", "label", `${hop.tool}(${args})`));
+  if (hop.mode === "human_on_loop") bar.append(el("span", "badge mode-on", "human on the loop"));
+  if (hop.mode === "human_in_loop") bar.append(el("span", "badge mode-in", "human in the loop"));
+  if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
+  bar.title = `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
+  row.append(bar);
+  return row;
+}
+
+function renderHops(hops) {
+  if (hops.length === scn.hopCount) return;
+  const lanes = $("lanes");
+  lanes.setAttribute("role", "list");
+  lanes.querySelectorAll(".hop").forEach((r) => r.remove());
+  hops.forEach((hop, i) => lanes.append(hopRow(hop, i + 1, i >= scn.hopCount && scn.hopCount > 0)));
+  scn.hopCount = hops.length;
+  $("lanes-empty").hidden = hops.length > 0;
+}
+
+function renderEvents(events) {
+  const list = $("scn-events");
+  for (const event of events) {
+    list.append(el("li", /^\d+\. /.test(event.text) ? "step" : "", event.text.trim()));
+  }
+  if (events.length) list.scrollTop = list.scrollHeight;
+}
+
+function listBlock(title, items) {
+  const wrap = el("div");
+  wrap.append(el("h3", "", title));
+  const ul = el("ul");
+  for (const item of items) ul.append(el("li", "", item));
+  wrap.append(ul);
+  return wrap;
+}
+
+function renderNomination(nom) {
+  const ev = nom.evidence;
+  const box = $("scn-nomination");
+  box.replaceChildren();
+  box.append(el("p", "", `Nomination ${nom.id} at ${nom.nai}. ${nom.rationale}`));
+  box.append(el("p", "assessment", `J2 assessment: ${ev.likelihood} (p=${ev.probability}), ${ev.confidence} confidence`));
+  box.append(listBlock("Why this confidence", ev.drivers));
+  box.append(listBlock("What would change it", ev.would_change));
+  box.append(el("h3", "", "Evidence counted"));
+  const table = el("table");
+  const head = el("tr");
+  for (const h of ["Report", "Discipline", "Rating", "Age (h)", "Weight"]) head.append(el("th", "", h));
+  table.append(head);
+  for (const r of ev.reports) {
+    const tr = el("tr");
+    tr.append(el("td", "", r.id), el("td", "", r.discipline), el("td", "", r.rating),
+      el("td", "num", String(r.age_hours)), el("td", "num", String(r.weight)));
+    table.append(tr);
+  }
+  box.append(table);
+  if (ev.set_aside.length) box.append(listBlock("Set aside", ev.set_aside.map((s) => `${s.report_id}: ${s.reason}`)));
+}
+
+function renderScenario(data) {
+  buildLaneHead(data.roles || {});
+  scn.status = data.status;
+  const pill = $("scn-status");
+  pill.textContent = STATUS_TEXT[data.status] || data.status;
+  pill.className = "status" + (data.status === "finished" ? " ok" : data.status === "failed" ? " bad"
+    : data.status === "awaiting_decision" ? " wait" : "");
+  $("scn-start").disabled = ACTIVE.has(data.status);
+  $("scn-stop").disabled = !data.agents_running && !ACTIVE.has(data.status);
+  if (data.error) setScnMessage(data.error, true);
+  renderEvents(data.events || []);
+  if (data.events && data.events.length) scn.lastEvent = data.last_event;
+  renderHops(data.hops || []);
+
+  const waiting = data.status === "awaiting_decision" && data.pending;
+  $("scn-decision").hidden = !waiting;
+  $("tab-alert").hidden = !waiting;
+  if (waiting && scn.pendingId !== data.pending.id) {
+    scn.pendingId = data.pending.id;
+    renderNomination(data.pending);
+    $("scn-decision-message").textContent = "";
+    document.title = "Decision required - MCP Workbench";
+    $("scn-decision-h").focus();
+  }
+  if (!waiting) {
+    scn.pendingId = null;
+    document.title = "MCP Workbench";
+  }
+  const run = [];
+  if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
+  if (data.run_dir) run.push(`traces in ${data.run_dir}`);
+  if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
+  $("scn-run").textContent = run.join("; ");
+}
+
+async function pollScenario() {
+  clearTimeout(scn.timer);
+  try {
+    renderScenario(await api(`/api/scenario?since=${scn.lastEvent}`));
+  } catch (e) { /* UI restarting */ }
+  const visible = !$("panel-scenario").hidden;
+  scn.timer = setTimeout(pollScenario, ACTIVE.has(scn.status) || visible ? 500 : 3000);
+}
+
+$("scn-start").addEventListener("click", async () => {
+  $("scn-start").disabled = true;
+  setScnMessage("Starting the five agents (a few seconds)...");
+  $("scn-events").replaceChildren();
+  scn.lastEvent = 0;
+  scn.hopCount = 0;
+  $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
+  try {
+    renderScenario(await api("/api/scenario/start", {}));
+    setScnMessage("");
+  } catch (e) {
+    setScnMessage(e.message, true);
+    $("scn-start").disabled = false;
+  }
+  pollScenario();
+});
+
+$("scn-stop").addEventListener("click", async () => {
+  renderScenario(await api("/api/scenario/stop", {}));
+  setScnMessage("Agents stopped.");
+});
+
+async function decide(decision) {
+  const approver = $("scn-approver").value;
+  try {
+    renderScenario(await api("/api/scenario/decide", { decision, approver }));
+    $("scn-start").focus();
+  } catch (e) {
+    $("scn-decision-message").textContent = e.message;
+    $("scn-decision-message").className = "message error";
+    if (decision !== "skip") $("scn-approver").focus();
+  }
+}
+$("scn-approve").addEventListener("click", () => decide("approve"));
+$("scn-reject").addEventListener("click", () => decide("reject"));
+$("scn-skip").addEventListener("click", () => decide("skip"));
+
 refreshStatus();
 pollTrace();
 setInterval(refreshStatus, 5000);
+pollScenario();

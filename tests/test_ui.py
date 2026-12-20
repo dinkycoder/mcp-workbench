@@ -54,3 +54,4 @@ def test_ui_rejects_foreign_host_and_non_json(ui_url: str) -> None:
 @pytest.mark.parametrize(("host", "expected"), [("127.0.0.1", True), ("localhost", True), ("::1", True), ("0.0.0.0", False), ("10.1.2.3", False)])
 def test_is_loopback(host: str, expected: bool) -> None:
     assert is_loopback(host) is expected
+

@@ -21,8 +21,9 @@ Approvals are enforced by the host (see ``policy.py``), never left to servers.
 
 from __future__ import annotations
 
+import inspect
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,8 +37,10 @@ from workbench.scenario.policy import mode_for
 from workbench.trace import TraceRecorder
 
 # A decider shows a nomination to a person and returns (decision, approver),
-# or None when no person is available, in which case nothing happens.
-Decider = Callable[[dict[str, Any]], tuple[str, str] | None]
+# or None when no person is available, in which case nothing happens. It may be
+# async (the web UI waits for a click) or plain (the command line uses input()).
+Choice = tuple[str, str] | None
+Decider = Callable[[dict[str, Any]], Choice | Awaitable[Choice]]
 Say = Callable[[str], None]
 
 
@@ -73,6 +76,10 @@ class Host:
         product = result.structured_content
         assert product["marking"] == MARKING, "every product must carry the synthetic marking"
         return dict(product["data"])
+
+    def mode_of(self, role: str, tool: str) -> str:
+        """The approval mode the host applies to ``role``'s ``tool``."""
+        return mode_for(tool, self._annotations.get(role, {}).get(tool))[0]
 
     def _gate(self, role: str, tool: str, arguments: dict[str, Any], mode: str, why: str, extra_meta: dict[str, Any] | None) -> None:
         """Apply the approval mode before the call goes out."""
@@ -140,6 +147,8 @@ async def run_vignette(host: Host) -> dict[str, Any]:
 
     say("7. Human IN the loop")
     choice = host.decider(nom)
+    if inspect.isawaitable(choice):
+        choice = await choice
     if choice is None:
         say("   No human decision available. Nomination stays PENDING; nothing happens (fail safe).")
         summary["decision"] = None
@@ -152,7 +161,7 @@ async def run_vignette(host: Host) -> dict[str, Any]:
                              {"nomination_id": nom["id"], "decision": decision, "approver": approver},
                              extra_meta={APPROVAL_KEY: record})
     summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
-    say(f"   {result['id']} {result['status']} by {result['decided_by']}. {result['effects']}")
+    say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
     return summary
 
 

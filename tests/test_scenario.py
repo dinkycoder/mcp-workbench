@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from mcp.types import TextContent, ToolAnnotations
 
+from tests.conftest import start_process, stop_process
 from workbench.client import connect
 from workbench.netutil import find_free_port
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
-from workbench.scenario.__main__ import agent_url, start_agents, stop_agents
+from workbench.scenario.processes import agent_url, start_agents, stop_agents
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -190,3 +193,55 @@ async def test_degraded_asset_cannot_be_retasked(agents: tuple[dict[str, str], P
         result = await client.call_tool("retask_asset", {"asset_id": "UAS-1", "nai_id": "NAI-05", "reason": "test"})
     assert result.is_error is True
     assert "DEGRADED" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
+
+
+# --- the UI's Scenario tab (its JSON API) ------------------------------------------
+@pytest.fixture(scope="module")
+def ui_url() -> Iterator[str]:
+    port = find_free_port()
+    proc = start_process(["-m", "workbench", "--no-browser", "--port", str(port)], port)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        stop_process(proc)
+
+
+def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
+    """The Scenario tab's API: start J2-J6, pause for a human, record the decision, stop."""
+    ports = {role: find_free_port() for role in ROLES}
+    with httpx2.Client(base_url=ui_url, timeout=60) as http:
+        started = http.post("/api/scenario/start", json={"ports": ports})
+        assert started.status_code == 200, started.text
+        assert started.json()["marking"] == MARKING
+        # Only one run at a time.
+        assert http.post("/api/scenario/start", json={"ports": ports}).status_code == 409
+
+        def wait_for(status: str) -> dict:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                snap = http.get("/api/scenario").json()
+                if snap["status"] == status:
+                    return snap
+                assert snap["status"] != "failed", snap["error"]
+                time.sleep(0.2)
+            raise AssertionError(f"scenario never reached {status}")
+
+        waiting = wait_for("awaiting_decision")
+        assert waiting["pending"]["status"] == "PENDING_HUMAN_DECISION"
+        assert waiting["pending"]["evidence"]["confidence"] == "high"
+        # The irreversible step has not been called yet.
+        assert "decide_engagement" not in [h["tool"] for h in waiting["hops"]]
+        # A decision needs a named person.
+        assert http.post("/api/scenario/decide", json={"decision": "approve", "approver": ""}).status_code == 400
+
+        http.post("/api/scenario/decide", json={"decision": "reject", "approver": "Watch officer"})
+        done = wait_for("finished")
+        assert done["decision"] == {"decision": "reject", "approver": "Watch officer"}
+        assert done["summary"]["decision"]["status"] == "REJECTED"
+        hops = done["hops"]
+        assert len(hops) == 22
+        assert hops[-1]["tool"] == "decide_engagement" and hops[-1]["mode"] == "human_in_loop"
+        assert done["agents_running"] is True
+
+        stopped = http.post("/api/scenario/stop", json={}).json()
+        assert stopped["agents_running"] is False
