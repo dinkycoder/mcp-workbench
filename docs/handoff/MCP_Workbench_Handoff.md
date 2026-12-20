@@ -35,7 +35,7 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **52 passed**.
+`python -m pytest` reports **65 passed**.
 
 ---
 
@@ -161,6 +161,15 @@ mcp-workbench/
       __init__.py
       recorder.py                TraceRecorder: ring buffer + JSONL
       transport.py               wiretap, httpx2 hooks, traced_stdio/traced_http
+    scenario/
+      __init__.py                MARKING, roles, ports, _meta keys
+      world.py                   seeded synthetic all-source world
+      fusion.py                  ratings -> likelihood and confidence
+      agents.py                  J2-J6 MCP servers that call each other
+      policy.py                  host approval policy (in / on the loop)
+      vignette.py                scripted host storyline
+      hops.py                    join agent traces into one chain
+      __main__.py                python -m workbench.scenario run|up|serve|world
     ui/
       __init__.py
       app.py                     Starlette app + JSON API
@@ -180,6 +189,7 @@ mcp-workbench/
     test_e2e_http.py
     test_trace.py
     test_server_status.py
+    test_scenario.py
     test_ui.py
   traces/                        created at run time, gitignored
 ```
@@ -420,7 +430,7 @@ choose Streamable HTTP, press *Start local HTTP server*, *Connect*, *Run*: the t
 ### Stage 7: Acceptance tests
 
 ```text
-STAGE 7 - Full test suite.
+STAGE 7 - Core test suite.
 Goal: the acceptance suite in Section 7 passes.
 Create exactly as in Section 7 / the appendix:
   tests/conftest.py, tests/e2e_helpers.py, tests/test_e2e_stdio.py, tests/test_e2e_http.py,
@@ -434,6 +444,46 @@ If a test fails, fix the application code, not the test.
 
 Expected output ends with: `52 passed in N.NNs`
 
+### Stage 8: Synthetic directorate scenario (agents talking to agents)
+
+```text
+STAGE 8 - Synthetic J2-J6 directorate agents over MCP.
+Goal: five MCP servers (J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans,
+J6 C4 and cyber) that call each other over Streamable HTTP, a scripted host storyline, and a human
+in the loop for the irreversible step. No LLM. Everything synthetic and marked.
+Create exactly as in the appendix:
+  workbench/scenario/__init__.py, world.py, fusion.py, agents.py, policy.py, vignette.py, hops.py,
+  __main__.py, and tests/test_scenario.py
+Requirements:
+- MARKING = "SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY" on every report and every tool result.
+- world.build_world(seed) is deterministic and returns a deep copy. Fictional theater (Blueland, Redland,
+  Grayland), fictional grid, mission names always prefixed "EX". All five disciplines (HUMINT, SIGINT,
+  GEOINT, MASINT, OSINT) with Admiralty ratings (reliability A-F, credibility 1-6).
+- fusion.fuse(): weight = reliability x credibility x freshness x second-hand x feed health; echoes
+  (same origin_id) count once; reports with influence indicators are set aside; ICD 203 likelihood
+  words; confidence from independent disciplines on the favoured side, strong fresh reporting and
+  significant opposing evidence.
+- Every tool returns StaffProduct(marking, agent, product, correlation_id, data).
+- Agents call peers with Client.call_tool(..., meta={correlationId, callerAgent}) under the
+  "io.github.mcp-workbench/" prefix and read it from ctx.request_context.meta.
+- policy.mode_for(): host policy first; annotations only as fallback; unknown non-read-only tools
+  need a human. J3.decide_engagement refuses without a matching humanApproval record in _meta.
+- NEVER real places, units, adversaries, systems or frequencies.
+```
+
+Verify:
+
+```powershell
+python -m workbench.scenario run --decision approve --approver "exercise operator"
+```
+
+Then run `python -m pytest`: it ends with `65 passed in N.NNs`.
+
+Expected scenario output (abridged): H-1 goes from `likely (p=0.74), moderate confidence` to `very likely (p=0.88), high
+confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 APPROVED by exercise operator`;
+then a table of 22 agent-to-agent hops. Without `--decision` and with no keyboard input, the nomination
+stays PENDING and only 21 hops occur.
+
 ---
 
 ## 5. Interface contracts
@@ -445,6 +495,7 @@ Expected output ends with: `52 passed in N.NNs`
 | `python -m workbench.server` | `--transport stdio\|http`, `--host`, `--port`, `--path` | `stdio`, `127.0.0.1`, `8765`, `/mcp` |
 | `python -m workbench.client` | `--transport stdio\|http`, `--url`, `--trace`, `--no-trace-file`; subcommands `info`, `tools`, `call NAME [JSON] [--term T]` | `stdio`, `http://127.0.0.1:8765/mcp` |
 | `python -m workbench` | `--host`, `--port`, `--no-browser` | `127.0.0.1`, `8700` |
+| `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`), `up`, `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; seed `7` |
 
 Binding to anything but loopback prints a multi-line `WARNING` to stderr (no authentication in week 1).
 
@@ -1053,6 +1104,203 @@ async def test_http_clients_share_one_process(http_server_url: str, recorder: Tr
     assert second["started_at"] == first["started_at"]
     # Other tests may share this server, so only require that the count kept rising.
     assert second["tool_calls_served"] > first["tool_calls_served"]
+```
+
+### `tests/test_scenario.py`
+
+```python
+"""Synthetic directorate scenario: world, fusion, approval policy, agents end to end."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mcp.types import TextContent, ToolAnnotations
+
+from workbench.client import connect
+from workbench.netutil import find_free_port
+from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
+from workbench.scenario.__main__ import agent_url, start_agents, stop_agents
+from workbench.scenario.fusion import fuse, weigh_report
+from workbench.scenario.hops import collect_hops
+from workbench.scenario.policy import mode_for
+from workbench.scenario.vignette import Host, run_vignette
+from workbench.scenario.world import SCENARIO_NOW, build_world
+from workbench.trace import TraceRecorder
+
+
+def feed_status(world: dict[str, Any]) -> dict[str, str]:
+    return {a: world["links"][v["link"]]["status"] for a, v in world["assets"].items()}
+
+
+def assess(world: dict[str, Any], hypothesis: str, extra: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    reports = [r for r in world["reports"] if r["hypothesis"] == hypothesis] + (extra or [])
+    return fuse(reports, feed_status(world), SCENARIO_NOW)
+
+
+# --- the synthetic world ------------------------------------------------------
+def test_world_is_deterministic_and_marked() -> None:
+    a, b = build_world(7), build_world(7)
+    assert a == b
+    assert build_world(8)["missions"] != a["missions"] or build_world(8)["nais"] != a["nais"]
+    assert all(name.startswith("EX ") for name in a["missions"].values())
+    assert a["marking"] == MARKING
+    assert all(r["marking"] == MARKING for r in a["reports"])
+
+
+def test_world_is_all_source() -> None:
+    world = build_world()
+    assert {r["discipline"] for r in world["reports"]} == {"HUMINT", "SIGINT", "GEOINT", "MASINT", "OSINT"}
+    for r in world["reports"]:
+        assert r["reliability"] in "ABCDEF" and r["credibility"] in "123456"
+
+
+def test_build_world_returns_independent_copies() -> None:
+    world = build_world()
+    world["assets"]["UAS-2"]["assigned_nai"] = "NAI-99"
+    assert build_world()["assets"]["UAS-2"]["assigned_nai"] == "NAI-02"
+
+
+# --- fusion and confidence ----------------------------------------------------
+def test_initial_assessment_is_likely_with_moderate_confidence() -> None:
+    a = assess(build_world(), "H-1")
+    assert a["likelihood"] == "likely"
+    assert a["confidence"] == "moderate"
+    assert a["corroborating_disciplines"] == ["MASINT", "SIGINT"]
+
+
+def test_echoes_count_once_and_influence_items_are_set_aside() -> None:
+    a = assess(build_world(), "H-1")
+    counted = {e["report_id"] for e in a["evidence"]}
+    assert "R-105" in counted and not {"R-106", "R-107"} & counted
+    assert {e["report_id"] for e in a["echoes"]} == {"R-106", "R-107"}
+    assert [s["report_id"] for s in a["set_aside"]] == ["R-108"]
+
+
+def test_quality_factors_lower_weight() -> None:
+    world = build_world()
+    sigint = next(r for r in world["reports"] if r["id"] == "R-101")
+    healthy = weigh_report(sigint, "NOMINAL", SCENARIO_NOW)["weight"]
+    degraded = weigh_report(sigint, "DEGRADED", SCENARIO_NOW)["weight"]
+    assert degraded == pytest.approx(healthy * 0.6, abs=1e-3)
+    humint = next(r for r in world["reports"] if r["id"] == "R-103")
+    assert weigh_report(humint, "NOMINAL", SCENARIO_NOW)["factors"]["second_hand"] == 0.7
+    stale = next(r for r in world["reports"] if r["id"] == "R-102")
+    assert weigh_report(stale, "NOMINAL", SCENARIO_NOW)["factors"]["freshness"] == 0.25
+
+
+def test_fresh_independent_discipline_raises_confidence() -> None:
+    world = build_world()
+    latent = world["latent_observations"]["GEOINT:NAI-04"]
+    fresh = {**latent, "id": "R-T1", "discipline": "GEOINT", "asset": "UAS-2", "nai": "NAI-04",
+             "observed_at": SCENARIO_NOW.isoformat(), "origin_id": "R-T1"}
+    a = assess(world, "H-1", [fresh])
+    assert (a["likelihood"], a["confidence"]) == ("very likely", "high")
+
+
+def test_fresh_report_through_degraded_feed_is_not_strong() -> None:
+    world = build_world()
+    latent = world["latent_observations"]["GEOINT:NAI-04"]
+    via_uas1 = {**latent, "id": "R-T2", "discipline": "GEOINT", "asset": "UAS-1", "nai": "NAI-04",
+                "observed_at": SCENARIO_NOW.isoformat(), "origin_id": "R-T2"}
+    a = assess(world, "H-1", [via_uas1])
+    assert "R-T2" not in " ".join(a["drivers"][1:2])
+    assert any("DEGRADED feed" in d for d in a["drivers"])
+
+
+def test_refuted_hypothesis_gets_confidence_from_contradicting_evidence() -> None:
+    a = assess(build_world(), "H-2")
+    assert a["evidence_favours"] == "contradicts"
+    assert a["likelihood"] in ("very unlikely", "unlikely")
+    assert a["confidence"] == "moderate"
+
+
+# --- host approval policy -----------------------------------------------------
+def test_policy_is_owned_by_the_host() -> None:
+    assert mode_for("decide_engagement")[0] == "human_in_loop"
+    # A server cannot talk its way out of an approval by claiming read-only.
+    lying = ToolAnnotations(read_only_hint=True)
+    assert mode_for("decide_engagement", lying)[0] == "human_in_loop"
+    assert mode_for("retask_asset")[0] == "human_on_loop"
+    assert mode_for("all_source_assessment", ToolAnnotations(read_only_hint=True))[0] == "auto"
+    # Unknown and not read-only: fail safe.
+    assert mode_for("some_new_tool", ToolAnnotations(read_only_hint=False))[0] == "human_in_loop"
+    assert mode_for("some_new_tool", None)[0] == "human_in_loop"
+
+
+# --- agents end to end over Streamable HTTP ----------------------------------------
+@pytest.fixture
+def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
+    ports = {role: find_free_port() for role in ROLES}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    try:
+        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
+    finally:
+        stop_agents(procs)
+
+
+@pytest.mark.anyio
+async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    shown: list[dict[str, Any]] = []
+
+    def decider(nomination: dict[str, Any]) -> tuple[str, str]:
+        shown.append(nomination)
+        return "approve", "test operator"
+
+    host = Host(urls, run_dir / "HOST", lambda _line: None, decider)
+    summary = await run_vignette(host)
+
+    assert summary["assessment_before"]["likelihood"] == "likely"
+    assert summary["assessment_before"]["confidence"] == "moderate"
+    assert summary["assessment_after"]["likelihood"] == "very likely"
+    assert summary["assessment_after"]["confidence"] == "high"
+    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    # The person saw the evidence, including what was set aside, before deciding.
+    assert shown[0]["evidence"]["confidence"] == "high"
+    assert shown[0]["evidence"]["set_aside"]
+    modes = [a["mode"] for a in host.approvals]
+    assert modes == ["human_on_loop", "human_on_loop", "human_in_loop"]
+
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
+    pairs = {(h["from"], h["to"]) for h in hops}
+    assert {("HOST", "J2"), ("HOST", "J3"), ("J2", "J6"), ("J3", "J2"), ("J3", "J4"), ("J3", "J5"), ("J4", "J2"), ("J5", "J2")} <= pairs
+    assert all(h["mcp_name_header"] == h["tool"] for h in hops)
+    assert not any(h["is_error"] for h in hops)
+
+
+@pytest.mark.anyio
+async def test_no_human_means_nothing_happens(agents: tuple[dict[str, str], Path]) -> None:
+    urls, run_dir = agents
+    host = Host(urls, run_dir / "HOST", lambda _line: None, lambda _nom: None)
+    summary = await run_vignette(host)
+    assert summary["decision"] is None
+    assert host.approvals[-1]["outcome"] == "no decision; not called"
+
+    # Calling the irreversible tool directly, without a human approval record, is refused by J3.
+    async with connect("http", TraceRecorder(trace_dir=None), url=urls["J3"]) as client:
+        result = await client.call_tool(
+            "decide_engagement",
+            {"nomination_id": summary["nomination"], "decision": "approve", "approver": "someone"},
+            meta={CORRELATION_KEY: "test"},
+        )
+    assert result.is_error is True
+    assert "human approval record" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
+
+
+@pytest.mark.anyio
+async def test_degraded_asset_cannot_be_retasked(agents: tuple[dict[str, str], Path]) -> None:
+    urls, _ = agents
+    async with connect("http", TraceRecorder(trace_dir=None), url=urls["J2"]) as client:
+        result = await client.call_tool("retask_asset", {"asset_id": "UAS-1", "nai_id": "NAI-05", "reason": "test"})
+    assert result.is_error is True
+    assert "DEGRADED" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
 ```
 
 ### `tests/test_ui.py`
@@ -2809,6 +3057,1541 @@ async def traced_http(recorder: TraceRecorder, url: str) -> AsyncIterator[tuple[
             yield streams
 ```
 
+### `workbench/scenario/__init__.py`
+
+```python
+"""Synthetic combatant-command scenario: directorate agents talking over MCP.
+
+This package imagines the day DIA's chief AI officer described in August 2026:
+a collection-management agent (J2) talking to operations and fires (J3),
+contested logistics (J4), plans (J5) and C4/cyber (J6) agents.
+
+Everything here is **synthetic**: a fictional theater (Blueland, Redland,
+Grayland), fictional units, a fictional map grid and generated mission names
+prefixed ``EX``. Every record and every tool result carries ``MARKING``. No
+real places, units, adversaries, systems or frequencies appear anywhere.
+
+Each directorate is its own MCP server (one process, one port) and also an MCP
+client of the directorates it needs, so agent-to-agent traffic is ordinary MCP
+``tools/call`` over Streamable HTTP. A correlation ID in ``_meta`` ties every
+hop of one scenario run together in the trace.
+"""
+
+from __future__ import annotations
+
+MARKING = "SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY"
+
+# Directorates in this slice, with their default local ports (8800 + number).
+ROLES: dict[str, str] = {
+    "J2": "Intelligence: collection management and all-source fusion",
+    "J3": "Operations and fires",
+    "J4": "Contested logistics",
+    "J5": "Plans",
+    "J6": "C4 and cyber",
+}
+DEFAULT_PORTS: dict[str, int] = {"J2": 8802, "J3": 8803, "J4": 8804, "J5": 8805, "J6": 8806}
+
+# Custom _meta keys must not use the reserved io.modelcontextprotocol/ prefix;
+# a reverse-DNS prefix of our own keeps them from clashing with anyone else's.
+META_PREFIX = "io.github.mcp-workbench/"
+CORRELATION_KEY = META_PREFIX + "correlationId"
+CALLER_KEY = META_PREFIX + "callerAgent"
+
+DEFAULT_SEED = 7
+```
+
+### `workbench/scenario/world.py`
+
+```python
+"""The synthetic world: a deterministic, seeded, all-source scenario.
+
+``build_world(seed)`` always returns the same world for the same seed, so every
+agent process can build its own copy and they agree without sharing files, and
+nothing has to be carried into a secure network except this code.
+
+What is in the world
+--------------------
+* A fictional theater: Blueland (host nation, with a coalition task force),
+  Redland (opposing force) and Grayland (neutral). Locations are cells on a
+  fictional 20 km grid, never real coordinates.
+* Priority intelligence requirements (PIRs), hypotheses and named areas of
+  interest (NAIs).
+* Collection assets and the communications links they depend on (J6 owns the
+  links, so J2 must ask J6 whether a feed is healthy).
+* All-source reports (HUMINT, SIGINT, GEOINT, MASINT, OSINT), each rated with
+  the public Admiralty (NATO) system: source reliability A-F and information
+  credibility 1-6. Some reports are deliberately imperfect: stale imagery, a
+  second-hand HUMINT report, OSINT echoes of one original story, a planted
+  influence item and a contradicting report.
+* Latent observations: what an asset *would* collect if tasked to an NAI.
+  Retasking reveals them as new reports.
+* Supply points and routes (J4), the plan and its decision points (J5),
+  friendly forces (J3).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from typing import Any
+
+from workbench.scenario import DEFAULT_SEED, MARKING
+
+# Scenario clock. Report ages are measured against this, not the wall clock,
+# so results are reproducible. It is a fictional exercise date.
+SCENARIO_NOW = datetime(2031, 5, 14, 6, 0, tzinfo=timezone.utc)
+
+DISCIPLINES = ("HUMINT", "SIGINT", "GEOINT", "MASINT", "OSINT")
+
+# Word lists for synthetic mission names. Always prefixed "EX" so a generated
+# name can never be mistaken for a real operation.
+_ADJECTIVES = ["AMBER", "GLASS", "QUIET", "IRON", "SILVER", "HOLLOW", "COBALT", "PATIENT", "WOVEN", "NORTHERN"]
+_NOUNS = ["LATTICE", "HERON", "LANTERN", "MERIDIAN", "ANVIL", "TIDEWATER", "ORCHARD", "COMPASS", "KESTREL", "FOUNDRY"]
+
+
+def mission_name(rng: random.Random) -> str:
+    """A synthetic mission name such as ``EX AMBER LATTICE``."""
+    return f"EX {rng.choice(_ADJECTIVES)} {rng.choice(_NOUNS)}"
+
+
+def _ts(hours_ago: float) -> str:
+    return (SCENARIO_NOW - timedelta(hours=hours_ago)).isoformat(timespec="minutes")
+
+
+def _grid(rng: random.Random) -> str:
+    return f"GRID {rng.randint(1, 19):02d}-{rng.randint(1, 19):02d}"
+
+
+def build_world(seed: int = DEFAULT_SEED) -> dict[str, Any]:
+    """Return a fresh, mutable copy of the world for ``seed``."""
+    return copy.deepcopy(_cached_world(seed))
+
+
+@lru_cache(maxsize=8)
+def _cached_world(seed: int) -> dict[str, Any]:
+    rng = random.Random(seed)
+    names = []
+    while len(names) < 3:
+        name = mission_name(rng)
+        if name not in names:
+            names.append(name)
+    operation, collection_plan, sustainment_op = names
+
+    nais = {
+        "NAI-01": {"description": "road junction east of the border crossing", "grid": _grid(rng)},
+        "NAI-02": {"description": "river crossing site", "grid": _grid(rng)},
+        "NAI-03": {"description": "rail yard", "grid": _grid(rng)},
+        "NAI-04": {"description": "dispersed fuel and vehicle staging area", "grid": _grid(rng)},
+        "NAI-05": {"description": "disused airstrip", "grid": _grid(rng)},
+    }
+
+    world: dict[str, Any] = {
+        "marking": MARKING,
+        "seed": seed,
+        "scenario_time": SCENARIO_NOW.isoformat(timespec="minutes"),
+        "theater": {
+            "name": "Synthetic Theater AMBER",
+            "countries": {
+                "Blueland": "host nation; coalition task force deployed at its request",
+                "Redland": "opposing force (OPFOR)",
+                "Grayland": "neutral neighbour",
+            },
+            "grid_note": "Fictional 20 km grid. Not real coordinates.",
+        },
+        "missions": {
+            "operation": operation,
+            "collection_plan": collection_plan,
+            "sustainment_operation": sustainment_op,
+        },
+        "nais": nais,
+        "pirs": [
+            {
+                "id": "PIR-1",
+                "question": "Is Redland establishing a forward logistics node to support an offensive toward Route BLUE-2?",
+                "nais": ["NAI-04", "NAI-05"],
+                "hypotheses": ["H-1"],
+                "priority": 1,
+            },
+            {
+                "id": "PIR-2",
+                "question": "Will Redland reinforce the river crossing at NAI-02 within 72 hours?",
+                "nais": ["NAI-02"],
+                "hypotheses": ["H-2"],
+                "priority": 2,
+            },
+        ],
+        "hypotheses": {
+            "H-1": {"statement": "Redland is establishing a forward logistics node at NAI-04.", "nai": "NAI-04", "pir": "PIR-1"},
+            "H-2": {"statement": "Redland is reinforcing the river crossing at NAI-02.", "nai": "NAI-02", "pir": "PIR-2"},
+        },
+        # Collection assets. "link" is the J6 communications link the feed depends on.
+        "assets": {
+            "UAS-1": {"discipline": "GEOINT", "kind": "unmanned aircraft, full-motion video", "assigned_nai": "NAI-04", "link": "L-UAS-1"},
+            "UAS-2": {"discipline": "GEOINT", "kind": "unmanned aircraft, full-motion video", "assigned_nai": "NAI-02", "link": "L-UAS-2"},
+            "SAT-PASS": {"discipline": "GEOINT", "kind": "commercial-style imagery pass, every 24 h", "assigned_nai": None, "link": "L-SATCOM-1"},
+            "SIG-TEAM-1": {"discipline": "SIGINT", "kind": "ground collection team", "assigned_nai": "NAI-04", "link": "L-SIG-1"},
+            "GSN-ARRAY-1": {"discipline": "MASINT", "kind": "unattended ground sensor array", "assigned_nai": "NAI-04", "link": "L-GSN-1"},
+            "HUMINT-TEAM-1": {"discipline": "HUMINT", "kind": "source operations team", "assigned_nai": None, "link": "L-SATCOM-1"},
+            "OSINT-CELL": {"discipline": "OSINT", "kind": "open-source exploitation cell", "assigned_nai": None, "link": "L-SATCOM-1"},
+        },
+        # J6's view of the network. L-UAS-1 is degraded by cyber event CY-01.
+        "links": {
+            "L-UAS-1": {"kind": "UAS ground control and video downlink", "status": "DEGRADED", "cause": "CY-01", "latency_minutes": 45},
+            "L-UAS-2": {"kind": "UAS ground control and video downlink", "status": "NOMINAL", "cause": None, "latency_minutes": 2},
+            "L-SIG-1": {"kind": "SIGINT team reachback", "status": "NOMINAL", "cause": None, "latency_minutes": 5},
+            "L-GSN-1": {"kind": "ground sensor relay", "status": "NOMINAL", "cause": None, "latency_minutes": 3},
+            "L-SATCOM-1": {"kind": "theater SATCOM backbone", "status": "NOMINAL", "cause": None, "latency_minutes": 1},
+        },
+        "cyber_events": [
+            {
+                "id": "CY-01",
+                "observed_at": _ts(3),
+                "affects": ["L-UAS-1"],
+                "summary": "Anomalous traffic and sustained packet loss on the UAS-1 control link. Possible interference; attribution not assessed.",
+                "severity": "HIGH",
+                "status": "OPEN",
+            }
+        ],
+        "reports": [
+            # --- H-1: forward logistics node at NAI-04 ------------------------
+            {
+                "id": "R-101", "discipline": "SIGINT", "asset": "SIG-TEAM-1", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "B", "credibility": "2", "observed_at": _ts(2), "reported_at": _ts(1.5),
+                "summary": "Sharp rise in activity on a net assessed as Redland logistics coordination, centred on NAI-04.",
+            },
+            {
+                "id": "R-102", "discipline": "GEOINT", "asset": "SAT-PASS", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "B", "credibility": "2", "observed_at": _ts(26), "reported_at": _ts(24),
+                "summary": "Imagery shows roughly 30 tanker-type vehicles and new vehicle tracks at NAI-04. Cloud cover 10%.",
+                "quality_notes": ["stale: collected 26 h ago"],
+            },
+            {
+                "id": "R-103", "discipline": "HUMINT", "asset": "HUMINT-TEAM-1", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "C", "credibility": "3", "observed_at": _ts(10), "reported_at": _ts(8),
+                "second_hand": True,
+                "summary": "Source reports, through a relative who lives nearby, that fuel trucks have gathered near NAI-04.",
+            },
+            {
+                "id": "R-104", "discipline": "MASINT", "asset": "GSN-ARRAY-1", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "B", "credibility": "2", "observed_at": _ts(1), "reported_at": _ts(0.5),
+                "summary": "Ground sensors detect sustained heavy-vehicle traffic on the approaches to NAI-04. Sensor health nominal.",
+            },
+            {
+                "id": "R-105", "discipline": "OSINT", "asset": "OSINT-CELL", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "C", "credibility": "3", "observed_at": _ts(16), "reported_at": _ts(15),
+                "origin_id": "ORIG-COURIER-0513",
+                "summary": "Grayland regional news site reports fuel shortages at filling stations as Redland convoys pass near NAI-04.",
+            },
+            {
+                "id": "R-106", "discipline": "OSINT", "asset": "OSINT-CELL", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "D", "credibility": "3", "observed_at": _ts(14), "reported_at": _ts(13),
+                "origin_id": "ORIG-COURIER-0513",
+                "summary": "Social media post repeating the regional news story about fuel shortages near NAI-04.",
+            },
+            {
+                "id": "R-107", "discipline": "OSINT", "asset": "OSINT-CELL", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "supports", "reliability": "D", "credibility": "3", "observed_at": _ts(13), "reported_at": _ts(12),
+                "origin_id": "ORIG-COURIER-0513",
+                "summary": "Second social media account reposting the same fuel-shortage story, no new detail.",
+            },
+            {
+                "id": "R-108", "discipline": "OSINT", "asset": "OSINT-CELL", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "contradicts", "reliability": "E", "credibility": "5", "observed_at": _ts(6), "reported_at": _ts(6),
+                "influence_indicators": [
+                    "burst of near-identical posts from newly created accounts",
+                    "no original imagery; recycled photo",
+                    "narrative matches Redland state media within minutes",
+                ],
+                "summary": "Posts claim the NAI-04 area is a civilian fuel depot that coalition forces plan to strike.",
+            },
+            {
+                "id": "R-109", "discipline": "HUMINT", "asset": "HUMINT-TEAM-1", "nai": "NAI-04", "hypothesis": "H-1",
+                "stance": "contradicts", "reliability": "D", "credibility": "4", "observed_at": _ts(30), "reported_at": _ts(28),
+                "summary": "A different source reports no unusual activity near NAI-04.",
+            },
+            # --- H-2: reinforcing the river crossing at NAI-02 ----------------
+            {
+                "id": "R-201", "discipline": "OSINT", "asset": "OSINT-CELL", "nai": "NAI-02", "hypothesis": "H-2",
+                "stance": "supports", "reliability": "D", "credibility": "4", "observed_at": _ts(20), "reported_at": _ts(19),
+                "origin_id": "ORIG-FORUM-0512",
+                "summary": "Local forum post mentions engineer vehicles near the river.",
+            },
+            {
+                "id": "R-202", "discipline": "GEOINT", "asset": "UAS-2", "nai": "NAI-02", "hypothesis": "H-2",
+                "stance": "contradicts", "reliability": "B", "credibility": "2", "observed_at": _ts(4), "reported_at": _ts(3.5),
+                "summary": "Full-motion video shows no engineer equipment and no new defensive works at the crossing.",
+            },
+            {
+                "id": "R-203", "discipline": "HUMINT", "asset": "HUMINT-TEAM-1", "nai": "NAI-02", "hypothesis": "H-2",
+                "stance": "supports", "reliability": "F", "credibility": "6", "observed_at": _ts(40), "reported_at": _ts(36),
+                "summary": "Walk-in with no reporting history claims Redland will reinforce the crossing.",
+            },
+        ],
+        # What an asset would report if tasked to an NAI (revealed by retasking).
+        "latent_observations": {
+            "GEOINT:NAI-04": {
+                "hypothesis": "H-1", "stance": "supports", "reliability": "B", "credibility": "2",
+                "summary": "Full-motion video shows 40+ tanker-type vehicles, bulk fuel bladders and a guarded perimeter at NAI-04.",
+            },
+            "GEOINT:NAI-05": {
+                "hypothesis": "H-1", "stance": "neutral", "reliability": "B", "credibility": "2",
+                "summary": "Full-motion video shows the airstrip unused; no aircraft or fuel stocks.",
+            },
+            "GEOINT:NAI-02": {
+                "hypothesis": "H-2", "stance": "contradicts", "reliability": "B", "credibility": "2",
+                "summary": "Full-motion video again shows no engineer activity at the crossing.",
+            },
+        },
+        "logistics": {
+            "supply_points": {
+                "SP-ALPHA": {"grid": _grid(rng), "fuel_days_of_supply": 4.5, "ammunition_days_of_supply": 6.0},
+                "SP-BRAVO": {"grid": _grid(rng), "fuel_days_of_supply": 2.0, "ammunition_days_of_supply": 3.5},
+            },
+            "routes": {
+                "BLUE-1": {"from": "SP-ALPHA", "to": "SP-BRAVO", "transit_hours": 9, "near_nais": ["NAI-01"]},
+                "BLUE-2": {"from": "SP-ALPHA", "to": "SP-BRAVO", "transit_hours": 3, "near_nais": ["NAI-04"]},
+            },
+            "daily_fuel_consumption_days": 1.0,
+        },
+        "plan": {
+            "operation": operation,
+            "current_phase": "Phase II (shape)",
+            "phases": ["Phase I (deter)", "Phase II (shape)", "Phase III (defend)", "Phase IV (stabilize)"],
+            "decision_points": [
+                {
+                    "id": "DP-2",
+                    "condition": {"hypothesis": "H-1", "min_likelihood": 0.55, "min_confidence": "moderate"},
+                    "if_met": "Commander decides whether to execute Branch Plan B2: shift sustainment to Route BLUE-1 and nominate the NAI-04 node for engagement.",
+                    "if_not_met": "Continue Phase II; keep collection focus on NAI-04.",
+                },
+                {
+                    "id": "DP-3",
+                    "condition": {"hypothesis": "H-2", "min_likelihood": 0.55, "min_confidence": "moderate"},
+                    "if_met": "Commander decides whether to reposition engineer and air defense assets to cover NAI-02.",
+                    "if_not_met": "No change at NAI-02.",
+                },
+            ],
+        },
+        "friendly_forces": [
+            {"unit": "Coalition Task Force SYNTH (notional)", "role": "joint headquarters"},
+            {"unit": "1st Blueland Mechanized Brigade (notional)", "role": "main effort, east sector"},
+            {"unit": "Coalition Fires Battalion (notional)", "role": "general support"},
+        ],
+    }
+    for report in world["reports"]:
+        report["marking"] = MARKING
+        report.setdefault("second_hand", False)
+        report.setdefault("origin_id", report["id"])
+        report.setdefault("influence_indicators", [])
+        report.setdefault("quality_notes", [])
+    return world
+
+
+def main() -> None:
+    """``python -m workbench.scenario.world [seed]``: print the world as JSON."""
+    import sys
+
+    seed = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SEED
+    print(json.dumps(build_world(seed), indent=2))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### `workbench/scenario/fusion.py`
+
+```python
+"""All-source fusion: from rated reports to likelihood and analytic confidence.
+
+The method is deliberately simple and fully visible, because the point is to
+teach, not to be a real analytic engine. Every number below is a notional
+teaching constant, not doctrine.
+
+1. **Weight each report** by:
+   * source reliability (Admiralty A-F) and information credibility (1-6),
+   * freshness (age against the scenario clock),
+   * a penalty when the report is second-hand,
+   * the health of the feed it came through (J6 link status).
+2. **Count echoes once.** Reports that share an ``origin_id`` (one news story
+   and its reposts) are one piece of evidence: only the strongest counts.
+3. **Set aside suspected influence items** (reports with influence indicators).
+   They are listed, never counted for or against.
+4. **Net evidence** = supporting weight - contradicting weight, turned into a
+   probability with a sceptical logistic curve (one decent report alone does
+   not move a claim past even chance).
+5. **Likelihood words** follow the public ICD 203 estimative scale.
+6. **Confidence** (low / moderate / high) is about the side the evidence
+   favours: how many *independent disciplines* agree, whether a strong fresh
+   report exists, and whether significant evidence the other way stands.
+   High needs 3+ disciplines and a strong fresh report; moderate needs 2
+   disciplines or one strong fresh report; significant opposing evidence
+   lowers it one step.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping
+from datetime import datetime
+from typing import Any
+
+RELIABILITY_WEIGHT = {"A": 1.0, "B": 0.8, "C": 0.6, "D": 0.4, "E": 0.2, "F": 0.3}
+RELIABILITY_MEANING = {
+    "A": "completely reliable", "B": "usually reliable", "C": "fairly reliable",
+    "D": "not usually reliable", "E": "unreliable", "F": "reliability cannot be judged",
+}
+CREDIBILITY_WEIGHT = {"1": 1.0, "2": 0.8, "3": 0.6, "4": 0.4, "5": 0.2, "6": 0.3}
+CREDIBILITY_MEANING = {
+    "1": "confirmed by other sources", "2": "probably true", "3": "possibly true",
+    "4": "doubtful", "5": "improbable", "6": "truth cannot be judged",
+}
+FEED_WEIGHT = {"NOMINAL": 1.0, "DEGRADED": 0.6, "OFFLINE": 0.0, "UNKNOWN": 0.5}
+SECOND_HAND_FACTOR = 0.7
+
+FRESH_HOURS = 6       # at or under: full weight
+RECENT_HOURS = 24     # at or under: half weight; older: quarter weight
+
+CORROBORATION_FLOOR = 0.3      # a discipline "corroborates" if one of its reports weighs this much
+SIGNIFICANT_CONTRADICTION = 0.3
+SCEPTICISM_OFFSET = 1.0        # net evidence needed to reach even chance
+SLOPE = 1.5
+
+# ICD 203 estimative language: (upper bound of probability, words).
+LIKELIHOOD_SCALE = [
+    (0.05, "almost no chance"),
+    (0.20, "very unlikely"),
+    (0.45, "unlikely"),
+    (0.55, "roughly even chance"),
+    (0.80, "likely"),
+    (0.95, "very likely"),
+    (1.01, "almost certain"),
+]
+CONFIDENCE_ORDER = ["low", "moderate", "high"]
+
+
+def freshness(age_hours: float) -> float:
+    if age_hours <= FRESH_HOURS:
+        return 1.0
+    if age_hours <= RECENT_HOURS:
+        return 0.5
+    return 0.25
+
+
+def likelihood_words(probability: float) -> str:
+    for upper, words in LIKELIHOOD_SCALE:
+        if probability < upper:
+            return words
+    return LIKELIHOOD_SCALE[-1][1]
+
+
+def age_hours(observed_at: str, now: datetime) -> float:
+    return round((now - datetime.fromisoformat(observed_at)).total_seconds() / 3600, 1)
+
+
+def weigh_report(report: Mapping[str, Any], feed_status: str, now: datetime) -> dict[str, Any]:
+    """Return the report's weight and the factors that produced it."""
+    age = age_hours(report["observed_at"], now)
+    factors = {
+        "reliability": RELIABILITY_WEIGHT[report["reliability"]],
+        "credibility": CREDIBILITY_WEIGHT[report["credibility"]],
+        "freshness": freshness(age),
+        "second_hand": SECOND_HAND_FACTOR if report.get("second_hand") else 1.0,
+        "feed": FEED_WEIGHT.get(feed_status, FEED_WEIGHT["UNKNOWN"]),
+    }
+    weight = math.prod(factors.values())
+    return {
+        "report_id": report["id"],
+        "discipline": report["discipline"],
+        "stance": report["stance"],
+        "rating": f"{report['reliability']}{report['credibility']}",
+        "rating_meaning": f"{RELIABILITY_MEANING[report['reliability']]}; {CREDIBILITY_MEANING[report['credibility']]}",
+        "age_hours": age,
+        "feed_status": feed_status,
+        "factors": factors,
+        "weight": round(weight, 3),
+        "origin_id": report.get("origin_id", report["id"]),
+    }
+
+
+def fuse(
+    reports: Iterable[Mapping[str, Any]],
+    feed_status_by_asset: Mapping[str, str],
+    now: datetime,
+) -> dict[str, Any]:
+    """Fuse the reports bearing on one hypothesis into an assessment."""
+    weighed: list[dict[str, Any]] = []
+    set_aside: list[dict[str, Any]] = []
+    for report in reports:
+        if report.get("influence_indicators"):
+            set_aside.append({
+                "report_id": report["id"],
+                "discipline": report["discipline"],
+                "reason": "suspected influence operation: " + "; ".join(report["influence_indicators"]),
+            })
+            continue
+        if report["stance"] not in ("supports", "contradicts"):
+            continue
+        status = feed_status_by_asset.get(report.get("asset", ""), "UNKNOWN")
+        weighed.append(weigh_report(report, status, now))
+
+    # Echoes: keep only the strongest report per origin.
+    counted: dict[str, dict[str, Any]] = {}
+    echoes: list[dict[str, Any]] = []
+    for item in sorted(weighed, key=lambda w: w["weight"], reverse=True):
+        key = item["origin_id"]
+        if key in counted:
+            item["counted"] = False
+            item["note"] = f"echo of {counted[key]['report_id']}; counted once"
+            echoes.append(item)
+        else:
+            item["counted"] = True
+            counted[key] = item
+    evidence = list(counted.values())
+
+    support = sum(e["weight"] for e in evidence if e["stance"] == "supports")
+    contra = sum(e["weight"] for e in evidence if e["stance"] == "contradicts")
+    net = support - contra
+    probability = 1 / (1 + math.exp(-SLOPE * (net - SCEPTICISM_OFFSET)))
+
+    # Confidence is about the side the evidence favours: for a claim the evidence
+    # refutes, strong contradicting reporting is what makes us confident.
+    side = "supports" if net >= 0 else "contradicts"
+    opposing = contra if side == "supports" else support
+    corroborating = sorted({e["discipline"] for e in evidence if e["stance"] == side and e["weight"] >= CORROBORATION_FLOOR})
+    strong_fresh = [
+        e["report_id"] for e in evidence
+        if e["stance"] == side and e["factors"]["freshness"] == 1.0
+        and e["factors"]["reliability"] >= 0.8 and e["factors"]["credibility"] >= 0.8 and e["factors"]["feed"] == 1.0
+    ]
+    contradiction_significant = opposing >= SIGNIFICANT_CONTRADICTION
+
+    if len(corroborating) >= 3 and strong_fresh:
+        confidence = "high"
+    elif len(corroborating) >= 2 or strong_fresh:
+        confidence = "moderate"
+    else:
+        confidence = "low"
+    if contradiction_significant and confidence != "low":
+        confidence = CONFIDENCE_ORDER[CONFIDENCE_ORDER.index(confidence) - 1]
+
+    drivers: list[str] = []
+    drivers.append(
+        f"evidence {'supports' if side == 'supports' else 'refutes'} the hypothesis; "
+        f"{len(corroborating)} independent discipline(s) agree"
+        + (f": {', '.join(corroborating)}" if corroborating else "")
+    )
+    if strong_fresh:
+        drivers.append(f"strong fresh reporting (B2 or better, under {FRESH_HOURS} h, healthy feed): {', '.join(strong_fresh)}")
+    else:
+        drivers.append(f"no strong fresh report (B2 or better, under {FRESH_HOURS} h, healthy feed)")
+    for e in evidence:
+        if e["factors"]["freshness"] < 1.0 and e["stance"] == side and e["factors"]["reliability"] >= 0.8:
+            drivers.append(f"{e['report_id']} ({e['discipline']}) is {e['age_hours']} h old, so it counts for less")
+        if e["factors"]["second_hand"] < 1.0:
+            drivers.append(f"{e['report_id']} ({e['discipline']}) is second-hand")
+        if e["factors"]["feed"] < 1.0:
+            drivers.append(f"{e['report_id']} came through a {e['feed_status']} feed")
+    if echoes:
+        drivers.append(f"{len(echoes)} echo report(s) counted once with their original")
+    if set_aside:
+        drivers.append(f"{len(set_aside)} report(s) set aside as suspected influence items")
+    if opposing:
+        drivers.append(
+            f"opposing weight {opposing:.2f}" + (" is significant and lowers confidence" if contradiction_significant else " is outweighed")
+        )
+
+    would_change: list[str] = []
+    if confidence != "high":
+        missing = [d for d in ("GEOINT", "SIGINT", "MASINT", "HUMINT") if d not in corroborating]
+        if missing:
+            would_change.append(f"fresh corroboration from {', '.join(missing)}")
+        if not strong_fresh:
+            would_change.append(f"a B2-or-better report under {FRESH_HOURS} h old through a healthy feed")
+    would_change.append("credible reporting the other way from an independent discipline would lower confidence")
+
+    return {
+        "probability": round(probability, 2),
+        "likelihood": likelihood_words(probability),
+        "confidence": confidence,
+        "net_evidence": round(net, 3),
+        "supporting_weight": round(support, 3),
+        "contradicting_weight": round(contra, 3),
+        "evidence_favours": side,
+        "corroborating_disciplines": corroborating,
+        "drivers": drivers,
+        "would_change": would_change,
+        "evidence": evidence,
+        "echoes": echoes,
+        "set_aside": set_aside,
+    }
+
+
+def confidence_at_least(actual: str, minimum: str) -> bool:
+    return CONFIDENCE_ORDER.index(actual) >= CONFIDENCE_ORDER.index(minimum)
+```
+
+### `workbench/scenario/agents.py`
+
+```python
+"""The directorate agents: J2, J3, J4, J5 and J6 as MCP servers.
+
+Agent-to-agent over MCP
+-----------------------
+Each directorate runs as its own MCP server (its own process and port). When
+an agent needs another directorate, it becomes an MCP *client* of that agent
+and calls its tools with ordinary ``tools/call`` over Streamable HTTP. So
+"agents talking to agents" needs no new protocol here: an agent is a server
+to its callers and a client to its peers.
+
+Why HTTP: several agents call J2 (J3, J4 and J5 all ask it for assessments).
+Over stdio each caller would launch its own private J2 with its own memory, so
+J2's retasking would be invisible to the others. Over HTTP they all reach the
+same J2 process (see ``server_status`` in the glossary server).
+
+Correlation: the caller puts a correlation ID and its own name in ``_meta``
+(keys under ``io.github.mcp-workbench/``). Each agent copies the ID onto every
+call it makes, so the trace files of all five agents can be joined into one
+chain of hops.
+
+Slice 1 agents are scripted, not model-driven: their reasoning is plain Python
+so the whole scenario runs with no LLM. Slice 3 swaps in a model for the
+reasoning while keeping exactly these tools.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import TextContent, ToolAnnotations
+
+from workbench import __version__
+from workbench.client import connect
+from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING, META_PREFIX, ROLES
+from workbench.scenario.fusion import FRESH_HOURS, age_hours, confidence_at_least, fuse
+from workbench.scenario.world import SCENARIO_NOW
+from workbench.trace import TraceRecorder
+
+APPROVAL_KEY = META_PREFIX + "humanApproval"
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
+CHANGES_STATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+IRREVERSIBLE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+
+# Assets that can be moved to a new NAI (imagery passes, HUMINT and OSINT cannot).
+TASKABLE_ASSETS = {"UAS-1", "UAS-2", "SIG-TEAM-1", "GSN-ARRAY-1"}
+
+NaiId = Annotated[str, Field(pattern=r"^NAI-\d{2}$", description="Named area of interest, e.g. 'NAI-04'.", examples=["NAI-04"])]
+HypothesisId = Annotated[str, Field(pattern=r"^H-\d+$", description="Hypothesis ID, e.g. 'H-1'.", examples=["H-1"])]
+
+
+class StaffProduct(BaseModel):
+    """Every tool result: a marked staff product (this becomes the outputSchema)."""
+
+    marking: str = Field(description="Classification-style marking. Always synthetic.")
+    agent: str = Field(description="Directorate that produced this product.")
+    product: str = Field(description="What this product is.")
+    correlation_id: str | None = Field(description="Scenario run this product belongs to, from _meta.")
+    data: dict[str, Any] = Field(description="The product's content.")
+
+
+def correlation_of(ctx: Context) -> str | None:
+    meta = ctx.request_context.meta or {}
+    value = meta.get(CORRELATION_KEY)
+    return str(value) if value is not None else None
+
+
+class Peers:
+    """This agent's MCP connections to the other directorates."""
+
+    def __init__(self, role: str, urls: dict[str, str], recorder: TraceRecorder) -> None:
+        self.role = role
+        self.urls = urls
+        self.recorder = recorder
+
+    async def call(self, ctx: Context, peer: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Call ``peer``'s ``tool`` and return its product's ``data``."""
+        url = self.urls.get(peer)
+        if url is None:
+            raise ToolError(f"{self.role} has no connection configured for {peer}.")
+        meta = {CORRELATION_KEY: correlation_of(ctx) or "uncorrelated", CALLER_KEY: self.role}
+        try:
+            async with connect("http", self.recorder, url=url) as client:
+                result = await client.call_tool(tool, arguments or {}, meta=meta)
+        except ToolError:
+            raise
+        except Exception as exc:  # network failure, peer down
+            raise ToolError(f"{self.role} could not reach {peer} at {url}: {exc}") from exc
+        if result.is_error or not result.structured_content:
+            text = " ".join(b.text for b in result.content if isinstance(b, TextContent))
+            raise ToolError(f"{peer}.{tool} failed: {text}")
+        return dict(result.structured_content["data"])
+
+
+def _server(role: str) -> MCPServer:
+    return MCPServer(
+        f"scenario-{role.lower()}",
+        title=f"{role} agent ({ROLES[role]})",
+        version=__version__,
+        instructions=(
+            f"You are connected to the {role} agent ({ROLES[role]}) in a synthetic exercise. "
+            f"All content is marked {MARKING}. Products are notional and for training only."
+        ),
+        log_level="WARNING",
+    )
+
+
+def _product(role: str, product: str, ctx: Context, data: dict[str, Any]) -> StaffProduct:
+    return StaffProduct(marking=MARKING, agent=role, product=product, correlation_id=correlation_of(ctx), data=data)
+
+
+# --------------------------------------------------------------------------- J6
+def build_j6(world: dict[str, Any], peers: Peers) -> MCPServer:
+    mcp = _server("J6")
+
+    @mcp.tool(title="List communications links", annotations=READ_ONLY,
+              description="List every communications link J6 manages, with status (NOMINAL, DEGRADED, OFFLINE), cause and latency. Collection feeds depend on these links.")
+    async def list_links(ctx: Context) -> StaffProduct:
+        return _product("J6", "link status board", ctx, {"links": world["links"]})
+
+    @mcp.tool(title="Get one link's status", annotations=READ_ONLY,
+              description="Status of one communications link, e.g. 'L-UAS-1', including any open cyber event affecting it.")
+    async def get_link_status(link_id: Annotated[str, Field(pattern=r"^L-[A-Z0-9-]+$", examples=["L-UAS-1"])], ctx: Context) -> StaffProduct:
+        link = world["links"].get(link_id)
+        if link is None:
+            raise ToolError(f"Unknown link '{link_id}'. Known links: {', '.join(world['links'])}.")
+        events = [e for e in world["cyber_events"] if link_id in e["affects"]]
+        return _product("J6", "link status", ctx, {"link_id": link_id, **link, "cyber_events": events})
+
+    @mcp.tool(title="List cyber events", annotations=READ_ONLY,
+              description="Open and closed cyber events J6 is tracking, with the links they affect.")
+    async def list_cyber_events(ctx: Context) -> StaffProduct:
+        return _product("J6", "cyber event log", ctx, {"events": world["cyber_events"]})
+
+    return mcp
+
+
+# --------------------------------------------------------------------------- J2
+def build_j2(world: dict[str, Any], peers: Peers) -> MCPServer:
+    mcp = _server("J2")
+    next_report = {"n": 901}
+
+    async def feed_status(ctx: Context) -> tuple[dict[str, str], dict[str, Any]]:
+        links = (await peers.call(ctx, "J6", "list_links"))["links"]
+        status = {asset: links.get(a["link"], {}).get("status", "UNKNOWN") for asset, a in world["assets"].items()}
+        return status, links
+
+    @mcp.tool(title="List intelligence requirements", annotations=READ_ONLY,
+              description="List the priority intelligence requirements (PIRs), their hypotheses and the named areas of interest (NAIs) they cover.")
+    async def list_requirements(ctx: Context) -> StaffProduct:
+        return _product("J2", "requirements", ctx, {
+            "missions": world["missions"], "pirs": world["pirs"], "hypotheses": world["hypotheses"], "nais": world["nais"],
+        })
+
+    @mcp.tool(title="Query all-source reports", annotations=READ_ONLY,
+              description="Return raw all-source reports (HUMINT, SIGINT, GEOINT, MASINT, OSINT) with their Admiralty ratings, filtered by NAI, discipline or hypothesis. Use all_source_assessment for a fused judgement.")
+    async def query_reports(
+        ctx: Context,
+        nai_id: Annotated[str | None, Field(description="Filter by NAI, e.g. 'NAI-04'.")] = None,
+        discipline: Annotated[Literal["HUMINT", "SIGINT", "GEOINT", "MASINT", "OSINT"] | None, Field(description="Filter by discipline.")] = None,
+        hypothesis_id: Annotated[str | None, Field(description="Filter by hypothesis, e.g. 'H-1'.")] = None,
+    ) -> StaffProduct:
+        reports = [
+            r for r in world["reports"]
+            if (nai_id is None or r["nai"] == nai_id)
+            and (discipline is None or r["discipline"] == discipline)
+            and (hypothesis_id is None or r["hypothesis"] == hypothesis_id)
+        ]
+        return _product("J2", "report extract", ctx, {"count": len(reports), "reports": reports})
+
+    @mcp.tool(title="Report feed quality", annotations=READ_ONLY,
+              description="Data-quality profile of every collection feed: link status from J6, latency, and discipline-specific quality notes (imagery age, source ratings, OSINT echoes and influence indicators, sensor health).")
+    async def get_feed_quality(ctx: Context) -> StaffProduct:
+        status, links = await feed_status(ctx)
+        feeds = []
+        for asset_id, asset in world["assets"].items():
+            mine = [r for r in world["reports"] if r["asset"] == asset_id]
+            notes: list[str] = []
+            if asset["discipline"] == "GEOINT" and mine:
+                newest = min(age_hours(r["observed_at"], SCENARIO_NOW) for r in mine)
+                notes.append(f"newest imagery {newest} h old")
+            if asset["discipline"] == "HUMINT":
+                ratings = sorted({r["reliability"] + r["credibility"] for r in mine})
+                second = sum(1 for r in mine if r["second_hand"])
+                notes.append(f"source ratings {', '.join(ratings)}; {second} second-hand report(s)")
+            if asset["discipline"] == "OSINT":
+                origins = {r["origin_id"] for r in mine}
+                flagged = sum(1 for r in mine if r["influence_indicators"])
+                notes.append(f"{len(mine)} items from {len(origins)} original stories; {flagged} flagged as possible influence")
+            link = links.get(asset["link"], {})
+            if link.get("status") != "NOMINAL":
+                notes.append(f"link {asset['link']} {link.get('status')} ({link.get('cause')}); expect gaps and delay")
+            feeds.append({
+                "asset": asset_id, "discipline": asset["discipline"], "kind": asset["kind"],
+                "assigned_nai": asset["assigned_nai"], "link": asset["link"], "status": status[asset_id],
+                "latency_minutes": link.get("latency_minutes"), "reports_held": len(mine), "quality_notes": notes,
+            })
+        return _product("J2", "feed quality", ctx, {"feeds": feeds})
+
+    @mcp.tool(title="Assess collection gaps", annotations=READ_ONLY,
+              description="For one PIR, show which disciplines have fresh coverage of each NAI, where the gaps are, and which healthy assets could fill them. Checks link health with J6.")
+    async def assess_collection_gaps(pir_id: Annotated[str, Field(pattern=r"^PIR-\d+$", examples=["PIR-1"])], ctx: Context) -> StaffProduct:
+        pir = next((p for p in world["pirs"] if p["id"] == pir_id), None)
+        if pir is None:
+            raise ToolError(f"Unknown PIR '{pir_id}'. Known: {', '.join(p['id'] for p in world['pirs'])}.")
+        status, links = await feed_status(ctx)
+        by_nai = []
+        recommendations = []
+        for nai in pir["nais"]:
+            coverage = {}
+            for disc in ("GEOINT", "SIGINT", "MASINT", "HUMINT", "OSINT"):
+                ages = [age_hours(r["observed_at"], SCENARIO_NOW) for r in world["reports"] if r["nai"] == nai and r["discipline"] == disc]
+                coverage[disc] = min(ages) if ages else None
+            gaps = [d for d in ("GEOINT", "SIGINT", "MASINT") if coverage[d] is None or coverage[d] > FRESH_HOURS]
+            blocked = [
+                {"asset": a, "link": world["assets"][a]["link"], "status": status[a], "cause": links[world["assets"][a]["link"]].get("cause")}
+                for a in world["assets"] if world["assets"][a]["assigned_nai"] == nai and status[a] != "NOMINAL"
+            ]
+            for disc in gaps:
+                candidates = [
+                    a for a in TASKABLE_ASSETS
+                    if world["assets"][a]["discipline"] == disc and status[a] == "NOMINAL" and world["assets"][a]["assigned_nai"] != nai
+                ]
+                for a in sorted(candidates):
+                    recommendations.append({
+                        "asset": a, "to_nai": nai, "discipline": disc,
+                        "currently_on": world["assets"][a]["assigned_nai"],
+                        "why": f"{disc} coverage of {nai} is " + ("missing" if coverage[disc] is None else f"{coverage[disc]} h old")
+                        + (f"; assigned asset(s) {', '.join(b['asset'] for b in blocked)} degraded" if blocked else ""),
+                    })
+            by_nai.append({"nai": nai, "freshest_report_age_hours": coverage, "gaps": gaps, "degraded_assets": blocked})
+        return _product("J2", "collection gap analysis", ctx, {"pir": pir, "by_nai": by_nai, "recommendations": recommendations})
+
+    @mcp.tool(title="Retask a collection asset", annotations=CHANGES_STATE,
+              description="Move a collection asset to a new NAI and return what it collects there. Changes the collection plan, so the host may notify a human operator (human on the loop). Fails if the asset's link is not NOMINAL according to J6.")
+    async def retask_asset(
+        asset_id: Annotated[str, Field(description="Asset to move, e.g. 'UAS-2'.", examples=["UAS-2"])],
+        nai_id: NaiId,
+        reason: Annotated[str, Field(min_length=3, max_length=300, description="Why the asset is being moved.")],
+        ctx: Context,
+    ) -> StaffProduct:
+        if asset_id not in TASKABLE_ASSETS:
+            raise ToolError(f"'{asset_id}' cannot be retasked. Taskable assets: {', '.join(sorted(TASKABLE_ASSETS))}.")
+        if nai_id not in world["nais"]:
+            raise ToolError(f"Unknown NAI '{nai_id}'.")
+        asset = world["assets"][asset_id]
+        link = await peers.call(ctx, "J6", "get_link_status", {"link_id": asset["link"]})
+        if link["status"] != "NOMINAL":
+            raise ToolError(f"{asset_id} cannot be retasked: J6 reports link {asset['link']} {link['status']} ({link.get('cause')}).")
+        previous = asset["assigned_nai"]
+        asset["assigned_nai"] = nai_id
+        latent = world["latent_observations"].get(f"{asset['discipline']}:{nai_id}")
+        report_id = f"R-{next_report['n']}"
+        next_report["n"] += 1
+        observed = SCENARIO_NOW.isoformat(timespec="minutes")
+        report = {
+            "id": report_id, "discipline": asset["discipline"], "asset": asset_id, "nai": nai_id,
+            "hypothesis": latent["hypothesis"] if latent else None,
+            "stance": latent["stance"] if latent else "neutral",
+            "reliability": latent["reliability"] if latent else "B", "credibility": latent["credibility"] if latent else "2",
+            "observed_at": observed, "reported_at": observed, "second_hand": False, "origin_id": report_id,
+            "influence_indicators": [], "quality_notes": [], "marking": MARKING,
+            "summary": latent["summary"] if latent else f"No significant activity observed at {nai_id}.",
+        }
+        world["reports"].append(report)
+        return _product("J2", "retasking order and first report", ctx, {
+            "asset": asset_id, "from_nai": previous, "to_nai": nai_id, "reason": reason, "new_report": report,
+        })
+
+    @mcp.tool(title="All-source assessment", annotations=READ_ONLY,
+              description="Fuse every report bearing on a hypothesis into a likelihood (ICD 203 words) and an analytic confidence (low, moderate, high), with the drivers of that confidence, what would change it, per-report weights, echoes counted once and suspected influence items set aside. Checks feed health with J6.")
+    async def all_source_assessment(hypothesis_id: HypothesisId, ctx: Context) -> StaffProduct:
+        hyp = world["hypotheses"].get(hypothesis_id)
+        if hyp is None:
+            raise ToolError(f"Unknown hypothesis '{hypothesis_id}'. Known: {', '.join(world['hypotheses'])}.")
+        status, _ = await feed_status(ctx)
+        reports = [r for r in world["reports"] if r["hypothesis"] == hypothesis_id]
+        assessment = fuse(reports, status, SCENARIO_NOW)
+        return _product("J2", "all-source assessment", ctx, {
+            "hypothesis_id": hypothesis_id, **hyp, "as_of": world["scenario_time"], "assessment": assessment,
+        })
+
+    return mcp
+
+
+# --------------------------------------------------------------------------- J4
+def build_j4(world: dict[str, Any], peers: Peers) -> MCPServer:
+    mcp = _server("J4")
+    log = world["logistics"]
+
+    @mcp.tool(title="List supply points", annotations=READ_ONLY,
+              description="Supply points with fuel and ammunition days of supply.")
+    async def list_supply_points(ctx: Context) -> StaffProduct:
+        return _product("J4", "supply status", ctx, {"supply_points": log["supply_points"], "routes": log["routes"]})
+
+    @mcp.tool(title="Check route sustainment", annotations=READ_ONLY,
+              description="Assess whether a main supply route can sustain the force under threat: asks J2 for threat assessments near the route, then reports convoy risk, days of supply and an alternative if the route is contested.")
+    async def check_route_sustainment(route_id: Annotated[str, Field(pattern=r"^BLUE-\d$", examples=["BLUE-2"])], ctx: Context) -> StaffProduct:
+        route = log["routes"].get(route_id)
+        if route is None:
+            raise ToolError(f"Unknown route '{route_id}'. Known: {', '.join(log['routes'])}.")
+        threats = []
+        for hyp_id, hyp in world["hypotheses"].items():
+            if hyp["nai"] in route["near_nais"]:
+                a = (await peers.call(ctx, "J2", "all_source_assessment", {"hypothesis_id": hyp_id}))["assessment"]
+                threats.append({"hypothesis": hyp_id, "likelihood": a["likelihood"], "probability": a["probability"], "confidence": a["confidence"]})
+        contested = any(t["probability"] >= 0.55 and confidence_at_least(t["confidence"], "moderate") for t in threats)
+        risk = "HIGH" if contested else ("ELEVATED" if any(t["probability"] >= 0.45 for t in threats) else "LOW")
+        dest = log["supply_points"][route["to"]]
+        data: dict[str, Any] = {
+            "route": route_id, **route, "convoy_risk": risk, "threats": threats,
+            "destination_fuel_days_of_supply": dest["fuel_days_of_supply"],
+        }
+        if risk != "LOW":
+            alts = [(rid, r) for rid, r in log["routes"].items() if rid != route_id and r["to"] == route["to"]]
+            if alts:
+                alt_id, alt = alts[0]
+                extra = alt["transit_hours"] - route["transit_hours"]
+                after = round(dest["fuel_days_of_supply"] - log["daily_fuel_consumption_days"] * extra / 24, 2)
+                data["recommendation"] = (
+                    f"Shift convoys to {alt_id}: +{extra} h transit; {route['to']} fuel falls to {after} days of supply before the first convoy arrives."
+                )
+        return _product("J4", "route sustainment estimate", ctx, data)
+
+    return mcp
+
+
+# --------------------------------------------------------------------------- J5
+def build_j5(world: dict[str, Any], peers: Peers) -> MCPServer:
+    mcp = _server("J5")
+    plan = world["plan"]
+
+    @mcp.tool(title="Get the plan", annotations=READ_ONLY,
+              description="The operation plan: phases, current phase and decision points with their conditions.")
+    async def get_plan(ctx: Context) -> StaffProduct:
+        return _product("J5", "plan summary", ctx, plan)
+
+    @mcp.tool(title="Assess plan impact", annotations=READ_ONLY,
+              description="Ask J2 for the current assessment of a hypothesis and report which decision points it triggers and what the plan says to do. The decision itself belongs to the commander.")
+    async def assess_plan_impact(hypothesis_id: HypothesisId, ctx: Context) -> StaffProduct:
+        a = (await peers.call(ctx, "J2", "all_source_assessment", {"hypothesis_id": hypothesis_id}))["assessment"]
+        points = []
+        for dp in plan["decision_points"]:
+            cond = dp["condition"]
+            if cond["hypothesis"] != hypothesis_id:
+                continue
+            met = a["probability"] >= cond["min_likelihood"] and confidence_at_least(a["confidence"], cond["min_confidence"])
+            points.append({"id": dp["id"], "condition_met": met, "consequence": dp["if_met"] if met else dp["if_not_met"]})
+        return _product("J5", "plan impact assessment", ctx, {
+            "operation": plan["operation"], "current_phase": plan["current_phase"], "hypothesis_id": hypothesis_id,
+            "likelihood": a["likelihood"], "confidence": a["confidence"], "decision_points": points,
+            "note": "Decision points inform the commander; they do not decide.",
+        })
+
+    return mcp
+
+
+# --------------------------------------------------------------------------- J3
+def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
+    mcp = _server("J3")
+    nominations: dict[str, dict[str, Any]] = {}
+
+    def hypothesis_for(nai_id: str) -> str:
+        for hyp_id, hyp in world["hypotheses"].items():
+            if hyp["nai"] == nai_id:
+                return hyp_id
+        raise ToolError(f"No hypothesis covers {nai_id}.")
+
+    @mcp.tool(title="Get the operational picture", annotations=READ_ONLY,
+              description="Current operation, phase, friendly forces (notional) and named areas of interest.")
+    async def get_operational_picture(ctx: Context) -> StaffProduct:
+        return _product("J3", "operational picture", ctx, {
+            "operation": world["missions"]["operation"], "phase": world["plan"]["current_phase"],
+            "friendly_forces": world["friendly_forces"], "nais": world["nais"],
+        })
+
+    @mcp.tool(title="Request staff estimates", annotations=READ_ONLY,
+              description="For one NAI, gather the staff: J2's all-source assessment, J4's sustainment estimate for routes near it, and J5's plan impact. Returns one combined estimate.")
+    async def request_staff_estimates(nai_id: NaiId, ctx: Context) -> StaffProduct:
+        hyp_id = hypothesis_for(nai_id)
+        j2 = await peers.call(ctx, "J2", "all_source_assessment", {"hypothesis_id": hyp_id})
+        routes = [rid for rid, r in world["logistics"]["routes"].items() if nai_id in r["near_nais"]]
+        j4 = [await peers.call(ctx, "J4", "check_route_sustainment", {"route_id": rid}) for rid in routes]
+        j5 = await peers.call(ctx, "J5", "assess_plan_impact", {"hypothesis_id": hyp_id})
+        a = j2["assessment"]
+        return _product("J3", "combined staff estimate", ctx, {
+            "nai": nai_id, "hypothesis": j2["statement"],
+            "J2": {"likelihood": a["likelihood"], "probability": a["probability"], "confidence": a["confidence"], "drivers": a["drivers"]},
+            "J4": [{"route": e["route"], "convoy_risk": e["convoy_risk"], "recommendation": e.get("recommendation")} for e in j4],
+            "J5": {"decision_points": j5["decision_points"]},
+        })
+
+    @mcp.tool(title="Nominate for engagement", annotations=CHANGES_STATE,
+              description="Nominate the activity at an NAI for engagement, attaching J2's current evidence and confidence. Only creates a nomination: nothing happens until a human decides with decide_engagement. Refused unless J2 assesses the hypothesis at least 'likely' with at least moderate confidence.")
+    async def nominate_for_engagement(
+        nai_id: NaiId,
+        rationale: Annotated[str, Field(min_length=3, max_length=500, description="Why this nomination is proposed.")],
+        ctx: Context,
+    ) -> StaffProduct:
+        hyp_id = hypothesis_for(nai_id)
+        j2 = await peers.call(ctx, "J2", "all_source_assessment", {"hypothesis_id": hyp_id})
+        a = j2["assessment"]
+        if not (a["probability"] >= 0.55 and confidence_at_least(a["confidence"], "moderate")):
+            raise ToolError(f"Nomination refused: J2 assesses {hyp_id} as {a['likelihood']} with {a['confidence']} confidence; criteria are at least 'likely' and moderate.")
+        nom_id = f"N-{len(nominations) + 1}"
+        nominations[nom_id] = {
+            "id": nom_id, "nai": nai_id, "hypothesis": hyp_id, "rationale": rationale,
+            "status": "PENDING_HUMAN_DECISION",
+            "evidence": {
+                "likelihood": a["likelihood"], "probability": a["probability"], "confidence": a["confidence"],
+                "drivers": a["drivers"], "would_change": a["would_change"],
+                "reports": [{"id": e["report_id"], "discipline": e["discipline"], "rating": e["rating"], "age_hours": e["age_hours"], "weight": e["weight"]} for e in a["evidence"]],
+                "set_aside": a["set_aside"],
+            },
+            "nominated_at": (SCENARIO_NOW + timedelta(minutes=5)).isoformat(timespec="minutes"),
+        }
+        return _product("J3", "engagement nomination", ctx, nominations[nom_id])
+
+    @mcp.tool(title="Record a human engagement decision", annotations=IRREVERSIBLE,
+              description="Record a human commander's decision (approve or reject) on a pending nomination. Irreversible: the host must obtain the decision from a person first. The request must carry the human approval record in _meta; the server refuses without it. Notional exercise: no effects are simulated.")
+    async def decide_engagement(
+        nomination_id: Annotated[str, Field(pattern=r"^N-\d+$", examples=["N-1"])],
+        decision: Literal["approve", "reject"],
+        approver: Annotated[str, Field(min_length=2, max_length=100, description="Name or role of the human who decided.")],
+        ctx: Context,
+    ) -> StaffProduct:
+        nom = nominations.get(nomination_id)
+        if nom is None:
+            raise ToolError(f"Unknown nomination '{nomination_id}'.")
+        if nom["status"] != "PENDING_HUMAN_DECISION":
+            raise ToolError(f"{nomination_id} was already decided: {nom['status']}.")
+        # Defence in depth: the host must attach the human approval record it
+        # collected. The server cannot verify a human from here (week 5 adds
+        # signed approvals); it can refuse calls that do not even claim one.
+        record = (ctx.request_context.meta or {}).get(APPROVAL_KEY)
+        if not isinstance(record, dict) or record.get("approver") != approver or record.get("decision") != decision:
+            raise ToolError("Refused: no matching human approval record in _meta. A person must decide before this tool is called.")
+        nom["status"] = "APPROVED" if decision == "approve" else "REJECTED"
+        nom["decided_by"] = approver
+        nom["decided_at"] = record.get("decided_at")
+        return _product("J3", "engagement decision record", ctx, {
+            **nom, "effects": "None. Notional exercise: the decision is recorded and nothing else happens.",
+        })
+
+    return mcp
+
+
+BUILDERS = {"J2": build_j2, "J3": build_j3, "J4": build_j4, "J5": build_j5, "J6": build_j6}
+
+
+def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder) -> MCPServer:
+    """Build one directorate's MCP server, wired to its peers."""
+    if role not in BUILDERS:
+        raise ValueError(f"Unknown role {role!r}; expected one of {', '.join(BUILDERS)}")
+    return BUILDERS[role](world, Peers(role, peer_urls, recorder))
+```
+
+### `workbench/scenario/policy.py`
+
+```python
+"""Host-side approval policy: auto, human on the loop, human in the loop.
+
+DIA's chief AI officer drew the line by reversibility: some mission areas can
+accept "a human on the loop", but irreversible ones such as fires always keep
+"a human in the loop". This module turns that into code the *host* owns.
+
+* ``auto``: run without asking (read-only staff work).
+* ``human_on_loop``: run, but tell the operator, who can countermand.
+* ``human_in_loop``: do not run until a person has decided.
+
+Why the host decides, not the server: MCP tool annotations
+(``readOnlyHint``, ``destructiveHint``) are claims made by the server. A host
+must not let a server talk its way out of an approval. So the policy below is
+written by whoever runs the host; annotations are only a fallback for tools
+the policy does not name, and that fallback fails safe.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from mcp.types import ToolAnnotations
+
+Mode = Literal["auto", "human_on_loop", "human_in_loop"]
+
+# Written by the host's operator, not taken from any server.
+HOST_POLICY: dict[str, Mode] = {
+    "retask_asset": "human_on_loop",
+    "nominate_for_engagement": "human_on_loop",
+    "decide_engagement": "human_in_loop",
+}
+
+
+def mode_for(tool_name: str, annotations: ToolAnnotations | None = None) -> tuple[Mode, str]:
+    """Return the approval mode for a tool and the reason for it."""
+    if tool_name in HOST_POLICY:
+        return HOST_POLICY[tool_name], "named in the host policy"
+    if annotations is not None and annotations.read_only_hint is True:
+        return "auto", "not in host policy; server marks it read-only"
+    return "human_in_loop", "not in host policy and not marked read-only: fail safe"
+```
+
+### `workbench/scenario/vignette.py`
+
+```python
+"""The scripted scenario: the host (operator console) drives the directorates.
+
+The storyline, in order:
+
+1. J2 reads the requirements and assesses H-1 (a Redland forward logistics
+   node at NAI-04). J2 asks J6 about feed health: UAS-1's link is degraded by
+   cyber event CY-01, so the assessment is "likely" with moderate confidence.
+2. J2 finds the collection gaps and recommends moving UAS-2 to NAI-04.
+3. The host retasks UAS-2 (human ON the loop: the operator is told and may
+   countermand). Fresh imagery arrives.
+4. J2 reassesses: "very likely", high confidence.
+5. J3 gathers staff estimates: J2's assessment, J4's route sustainment (J4
+   asks J2 itself) and J5's plan impact (J5 asks J2 too).
+6. J3 nominates the node for engagement, attaching J2's evidence.
+7. Human IN the loop: nothing further happens until a person decides. The
+   decision, and who made it, goes to J3 and into the trace. Notional only:
+   no effects are simulated.
+
+Approvals are enforced by the host (see ``policy.py``), never left to servers.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from mcp.types import TextContent
+
+from workbench.client import connect
+from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
+from workbench.scenario.agents import APPROVAL_KEY
+from workbench.scenario.policy import mode_for
+from workbench.trace import TraceRecorder
+
+# A decider shows a nomination to a person and returns (decision, approver),
+# or None when no person is available, in which case nothing happens.
+Decider = Callable[[dict[str, Any]], tuple[str, str] | None]
+Say = Callable[[str], None]
+
+
+class ToolFailed(RuntimeError):
+    pass
+
+
+class Host:
+    """The operator console: calls directorates and enforces the approval policy."""
+
+    def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider) -> None:
+        self.urls = urls
+        self.recorder = TraceRecorder(trace_dir=trace_dir)
+        self.correlation_id = f"run-{uuid.uuid4().hex[:8]}"
+        self.say = say
+        self.decider = decider
+        self.approvals: list[dict[str, Any]] = []
+        # role -> tool name -> annotations, from each agent's tools/list.
+        self._annotations: dict[str, dict[str, Any]] = {}
+
+    async def call(self, role: str, tool: str, arguments: dict[str, Any], extra_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        meta = {CORRELATION_KEY: self.correlation_id, CALLER_KEY: "HOST", **(extra_meta or {})}
+        async with connect("http", self.recorder, url=self.urls[role]) as client:
+            if role not in self._annotations:
+                listed = await client.list_tools()
+                self._annotations[role] = {t.name: t.annotations for t in listed.tools}
+            mode, why = mode_for(tool, self._annotations[role].get(tool))
+            self._gate(role, tool, arguments, mode, why, extra_meta)
+            result = await client.call_tool(tool, arguments, meta=meta)
+        if result.is_error or not result.structured_content:
+            text = " ".join(b.text for b in result.content if isinstance(b, TextContent))
+            raise ToolFailed(f"{role}.{tool}: {text}")
+        product = result.structured_content
+        assert product["marking"] == MARKING, "every product must carry the synthetic marking"
+        return dict(product["data"])
+
+    def _gate(self, role: str, tool: str, arguments: dict[str, Any], mode: str, why: str, extra_meta: dict[str, Any] | None) -> None:
+        """Apply the approval mode before the call goes out."""
+        if mode == "human_on_loop":
+            self.say(f"   [human ON the loop] {role}.{tool} proceeds; operator notified and may countermand ({why}).")
+            self.approvals.append({"tool": tool, "mode": mode, "arguments": arguments, "outcome": "proceeded; operator notified"})
+        elif mode == "human_in_loop" and not (extra_meta and APPROVAL_KEY in extra_meta):
+            raise ToolFailed(f"{role}.{tool} needs a human decision first ({why}).")
+
+
+def _assessment_line(a: dict[str, Any]) -> str:
+    return f"{a['likelihood']} (p={a['probability']}), {a['confidence']} confidence"
+
+
+async def run_vignette(host: Host) -> dict[str, Any]:
+    """Run the storyline and return a summary of what happened."""
+    say = host.say
+    summary: dict[str, Any] = {"correlation_id": host.correlation_id, "marking": MARKING}
+
+    say("1. J2: requirements and first all-source assessment of H-1")
+    req = await host.call("J2", "list_requirements", {})
+    summary["operation"] = req["missions"]["operation"]
+    say(f"   Operation {req['missions']['operation']}. PIR-1: {req['pirs'][0]['question']}")
+    first = await host.call("J2", "all_source_assessment", {"hypothesis_id": "H-1"})
+    a1 = first["assessment"]
+    summary["assessment_before"] = {k: a1[k] for k in ("likelihood", "probability", "confidence")}
+    say(f"   H-1: {first['statement']} -> {_assessment_line(a1)}")
+    for d in a1["drivers"]:
+        say(f"     - {d}")
+
+    say("2. J2: collection gaps for PIR-1")
+    gaps = await host.call("J2", "assess_collection_gaps", {"pir_id": "PIR-1"})
+    for nai in gaps["by_nai"]:
+        degraded = ", ".join(f"{b['asset']} ({b['link']} {b['status']}, {b['cause']})" for b in nai["degraded_assets"]) or "none"
+        say(f"   {nai['nai']}: gaps {nai['gaps'] or 'none'}; degraded assets: {degraded}")
+    rec = next(r for r in gaps["recommendations"] if r["to_nai"] == "NAI-04")
+    say(f"   Recommendation: move {rec['asset']} from {rec['currently_on']} to {rec['to_nai']} ({rec['why']})")
+
+    say("3. Retask the asset")
+    order = await host.call("J2", "retask_asset", {"asset_id": rec["asset"], "nai_id": "NAI-04", "reason": rec["why"]})
+    new = order["new_report"]
+    summary["new_report"] = new["id"]
+    say(f"   {new['id']} ({new['discipline']} {new['reliability']}{new['credibility']}): {new['summary']}")
+
+    say("4. J2: reassess H-1")
+    second = await host.call("J2", "all_source_assessment", {"hypothesis_id": "H-1"})
+    a2 = second["assessment"]
+    summary["assessment_after"] = {k: a2[k] for k in ("likelihood", "probability", "confidence")}
+    say(f"   H-1 -> {_assessment_line(a2)}")
+
+    say("5. J3: staff estimates for NAI-04 (J3 asks J2, J4 and J5; J4 and J5 ask J2)")
+    est = await host.call("J3", "request_staff_estimates", {"nai_id": "NAI-04"})
+    for j4 in est["J4"]:
+        say(f"   J4 {j4['route']}: convoy risk {j4['convoy_risk']}. {j4['recommendation'] or ''}".rstrip())
+    for dp in est["J5"]["decision_points"]:
+        say(f"   J5 {dp['id']}: condition met={dp['condition_met']}. {dp['consequence']}")
+
+    say("6. J3: nominate for engagement")
+    nom = await host.call("J3", "nominate_for_engagement", {
+        "nai_id": "NAI-04",
+        "rationale": "Forward logistics node assessed very likely with high confidence; DP-2 met; supports Branch Plan B2.",
+    })
+    summary["nomination"] = nom["id"]
+    say(f"   {nom['id']} status {nom['status']}")
+
+    say("7. Human IN the loop")
+    choice = host.decider(nom)
+    if choice is None:
+        say("   No human decision available. Nomination stays PENDING; nothing happens (fail safe).")
+        summary["decision"] = None
+        host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", "outcome": "no decision; not called"})
+        return summary
+    decision, approver = choice
+    record = {"approver": approver, "decision": decision, "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
+    host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", **record})
+    result = await host.call("J3", "decide_engagement",
+                             {"nomination_id": nom["id"], "decision": decision, "approver": approver},
+                             extra_meta={APPROVAL_KEY: record})
+    summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
+    say(f"   {result['id']} {result['status']} by {result['decided_by']}. {result['effects']}")
+    return summary
+
+
+def describe_nomination(nom: dict[str, Any]) -> str:
+    """The text a human sees before deciding: evidence, not just a conclusion."""
+    ev = nom["evidence"]
+    lines = [
+        f"   NOMINATION {nom['id']} at {nom['nai']} ({MARKING})",
+        f"   Rationale: {nom['rationale']}",
+        f"   J2 assessment: {ev['likelihood']} (p={ev['probability']}), {ev['confidence']} confidence",
+        "   Why this confidence:",
+        *[f"     - {d}" for d in ev["drivers"]],
+        "   What would change it:",
+        *[f"     - {w}" for w in ev["would_change"]],
+        "   Evidence counted (rating, age, weight):",
+        *[f"     - {r['id']} {r['discipline']} {r['rating']}, {r['age_hours']} h, {r['weight']}" for r in ev["reports"]],
+    ]
+    if ev["set_aside"]:
+        lines.append("   Set aside:")
+        lines += [f"     - {s['report_id']}: {s['reason']}" for s in ev["set_aside"]]
+    return "\n".join(lines)
+```
+
+### `workbench/scenario/hops.py`
+
+```python
+"""Join the trace files of every agent into one chain of hops.
+
+Each participant (the HOST and each directorate) records the calls *it makes*
+in its own trace directory. Every ``tools/call`` carries the run's correlation
+ID in ``_meta``, so filtering all files by that ID and sorting by time gives
+the whole conversation: who called whom, which tool, and whether it failed.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from workbench.scenario import CORRELATION_KEY
+
+
+def collect_hops(run_dir: Path, correlation_id: str, url_to_role: dict[str, str]) -> list[dict[str, Any]]:
+    """Return every tools/call hop for ``correlation_id``, oldest first."""
+    hops: list[dict[str, Any]] = []
+    for caller_dir in sorted(p for p in run_dir.iterdir() if p.is_dir()):
+        for path in sorted(caller_dir.glob("*.jsonl")):
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            for i, rec in enumerate(records):
+                if rec["kind"] != "request" or rec["method"] != "tools/call" or rec["direction"] != "client->server":
+                    continue
+                params = rec["payload"].get("params", {})
+                if (params.get("_meta") or {}).get(CORRELATION_KEY) != correlation_id:
+                    continue
+                url = (rec.get("http") or {}).get("url", "")
+                response = next(
+                    (r for r in records[i + 1:] if r["direction"] == "server->client" and r["id"] == rec["id"] and r["kind"] in ("response", "error")),
+                    None,
+                )
+                is_error = bool(response and (response["kind"] == "error" or response["payload"].get("result", {}).get("isError")))
+                hops.append({
+                    "ts": rec["ts"],
+                    "from": caller_dir.name,
+                    "to": url_to_role.get(url, url),
+                    "tool": params.get("name"),
+                    "arguments": params.get("arguments", {}),
+                    "mcp_name_header": ((rec.get("http") or {}).get("mcp_headers") or {}).get("Mcp-Name"),
+                    "status": (response or {}).get("http", {}).get("status") if response else None,
+                    "is_error": is_error,
+                })
+    hops.sort(key=lambda h: h["ts"])
+    return hops
+
+
+def render_hops(hops: list[dict[str, Any]]) -> str:
+    """A plain-text table of hops, with indentation showing who called whom."""
+    lines = [f"{'#':>3}  {'from':<5} -> {'to':<4}  tool"]
+    depth = {"HOST": 0}
+    for n, hop in enumerate(hops, 1):
+        level = depth.get(hop["from"], 1)
+        depth[hop["to"]] = level + 1
+        args = ", ".join(f"{k}={v}" for k, v in hop["arguments"].items() if k != "reason" and k != "rationale")
+        flag = "  [tool error]" if hop["is_error"] else ""
+        lines.append(f"{n:>3}  {hop['from']:<5} -> {hop['to']:<4}  {'  ' * level}{hop['tool']}({args}){flag}")
+    return "\n".join(lines)
+```
+
+### `workbench/scenario/__main__.py`
+
+```python
+"""``python -m workbench.scenario``: run the synthetic directorate scenario.
+
+Commands::
+
+    python -m workbench.scenario run                # start J2-J6, run the storyline, stop them
+    python -m workbench.scenario run --decision reject --approver "Watch officer"
+    python -m workbench.scenario up                 # start J2-J6 and keep them running (Ctrl+C)
+    python -m workbench.scenario serve --role J2    # one agent (used by run/up)
+    python -m workbench.scenario world              # print the synthetic world as JSON
+
+While ``up`` is running, point the workbench UI (Streamable HTTP) at any agent,
+e.g. http://127.0.0.1:8802/mcp for J2, and call its tools by hand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import anyio
+
+from workbench import DEFAULT_HOST, DEFAULT_MCP_PATH
+from workbench.netutil import port_is_open, warn_if_exposed
+from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.hops import collect_hops, render_hops
+from workbench.scenario.vignette import Host, describe_nomination, run_vignette
+from workbench.scenario.world import build_world
+from workbench.trace import TraceRecorder
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def agent_url(host: str, port: int) -> str:
+    return f"http://{host}:{port}{DEFAULT_MCP_PATH}"
+
+
+def parse_ports(text: str | None) -> dict[str, int]:
+    """``J2=9102,J3=9103`` -> ports; unspecified roles keep their defaults."""
+    ports = dict(DEFAULT_PORTS)
+    if text:
+        for part in text.split(","):
+            role, _, port = part.partition("=")
+            ports[role.strip()] = int(port)
+    return ports
+
+
+def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None) -> list[subprocess.Popen[bytes]]:
+    """Start one process per directorate and wait until all are listening."""
+    busy = [f"{r}:{p}" for r, p in ports.items() if port_is_open(host, p)]
+    if busy:
+        raise SystemExit(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or pass --ports.")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
+    port_arg = ",".join(f"{r}={p}" for r, p in ports.items())
+    procs = []
+    for role in ROLES:
+        args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
+                "--ports", port_arg, "--seed", str(seed)]
+        if run_dir is None:
+            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            continue
+        args += ["--trace-dir", str(run_dir / role)]
+        # The child inherits its own handle; close ours at once so Windows can
+        # later delete or move the run directory.
+        with open(run_dir / f"{role}.log", "wb") as log:
+            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log))
+    deadline = time.monotonic() + 30
+    for role, proc in zip(ROLES, procs):
+        while not port_is_open(host, ports[role]):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                stop_agents(procs)
+                raise SystemExit(f"{role} agent failed to start on port {ports[role]}; see its log.")
+            time.sleep(0.1)
+    return procs
+
+
+def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
+    for proc in procs:
+        proc.terminate()
+    for proc in procs:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    from workbench.scenario.agents import build_agent
+
+    ports = parse_ports(args.ports)
+    urls = {r: agent_url(args.host, p) for r, p in ports.items() if r != args.role}
+    recorder = TraceRecorder(trace_dir=Path(args.trace_dir) if args.trace_dir else None)
+    server = build_agent(args.role, build_world(args.seed), urls, recorder)
+    warn_if_exposed(args.host, f"The {args.role} agent")
+    print(f"{args.role} agent ({ROLES[args.role]}): {agent_url(args.host, ports[args.role])}  [{MARKING}]", file=sys.stderr, flush=True)
+    server.run(transport="streamable-http", host=args.host, port=ports[args.role], streamable_http_path=DEFAULT_MCP_PATH)
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    ports = parse_ports(args.ports)
+    procs = start_agents(args.host, ports, args.seed, None)
+    print(f"Directorate agents running [{MARKING}]:")
+    for role, port in ports.items():
+        print(f"  {role}  {ROLES[role]:<55} {agent_url(args.host, port)}")
+    print("Press Ctrl+C to stop them.")
+    try:
+        while all(p.poll() is None for p in procs):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_agents(procs)
+
+
+def make_decider(args: argparse.Namespace):
+    def decide(nomination: dict) -> tuple[str, str] | None:
+        print(describe_nomination(nomination))
+        if args.decision:
+            print(f"   Decision supplied on the command line: {args.decision} by {args.approver}")
+            return args.decision, args.approver
+        if not sys.stdin.isatty():
+            return None
+        answer = input("   Approve or reject? [approve/reject/skip]: ").strip().lower()
+        if answer not in ("approve", "reject"):
+            return None
+        name = input("   Your name or role: ").strip() or "unnamed operator"
+        return answer, name
+    return decide
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    ports = parse_ports(args.ports)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = (Path(args.trace_root) if args.trace_root else Path.cwd() / "traces" / "scenario") / stamp
+    run_dir.mkdir(parents=True, exist_ok=True)
+    urls = {r: agent_url(args.host, p) for r, p in ports.items()}
+    print(f"[{MARKING}]  run directory: {run_dir}")
+    procs = start_agents(args.host, ports, args.seed, run_dir)
+    try:
+        host = Host(urls, run_dir / "HOST", print, make_decider(args))
+        summary = anyio.run(run_vignette, host)
+    finally:
+        stop_agents(procs)
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
+    table = render_hops(hops)
+    print(f"\nAgent-to-agent hops for {summary['correlation_id']} ({len(hops)} tools/call messages):")
+    print(table)
+    summary["approvals"] = host.approvals
+    summary["hop_count"] = len(hops)
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (run_dir / "hops.txt").write_text(table + "\n", encoding="utf-8")
+    print(f"\nSummary, hops and every agent's trace: {run_dir}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m workbench.scenario", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--host", default=DEFAULT_HOST, help=f"Bind/connect address (default {DEFAULT_HOST}).")
+        p.add_argument("--ports", help="Override ports, e.g. J2=9102,J3=9103 (defaults 8802-8806).")
+        p.add_argument("--seed", type=int, default=DEFAULT_SEED, help=f"World seed (default {DEFAULT_SEED}).")
+
+    run = sub.add_parser("run", help="Start the agents, run the storyline, stop them.")
+    common(run)
+    run.add_argument("--decision", choices=["approve", "reject"], help="Human decision, for unattended runs.")
+    run.add_argument("--approver", default="exercise operator", help="Who made the --decision.")
+    run.add_argument("--trace-root", help="Where run directories go (default traces/scenario).")
+    run.set_defaults(func=cmd_run)
+
+    up = sub.add_parser("up", help="Start all agents and keep them running.")
+    common(up)
+    up.set_defaults(func=cmd_up)
+
+    serve = sub.add_parser("serve", help="Run one directorate agent.")
+    common(serve)
+    serve.add_argument("--role", choices=list(ROLES), required=True)
+    serve.add_argument("--trace-dir", help="Record this agent's outgoing calls here.")
+    serve.set_defaults(func=cmd_serve)
+
+    world = sub.add_parser("world", help="Print the synthetic world as JSON.")
+    world.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    world.set_defaults(func=lambda a: print(json.dumps(build_world(a.seed), indent=2)))
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
+```
+
 ### `workbench/ui/__init__.py`
 
 ```python
@@ -3761,6 +5544,7 @@ TEST_FILES = [
     "tests/test_e2e_http.py",
     "tests/test_trace.py",
     "tests/test_server_status.py",
+    "tests/test_scenario.py",
     "tests/test_ui.py",
 ]
 
@@ -3784,6 +5568,14 @@ APPENDIX_FILES = [
     "workbench/trace/__init__.py",
     "workbench/trace/recorder.py",
     "workbench/trace/transport.py",
+    "workbench/scenario/__init__.py",
+    "workbench/scenario/world.py",
+    "workbench/scenario/fusion.py",
+    "workbench/scenario/agents.py",
+    "workbench/scenario/policy.py",
+    "workbench/scenario/vignette.py",
+    "workbench/scenario/hops.py",
+    "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
     "workbench/ui/app.py",
     "workbench/ui/static/index.html",
@@ -4181,7 +5973,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 52 tests, about 10 seconds
+python -m pytest                                # 65 tests, about 15 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -4380,6 +6172,87 @@ your environment; that is a reason to be careful what any stdio tool returns.)
 
 ---
 
+## Synthetic directorate scenario: agents talking to agents
+
+In August 2026 DIA's chief AI officer described a combatant command where a collection-management agent
+talks to operations and fires (J3), contested logistics (J4), plans (J5) and C4/cyber (J6) agents, with a
+human *in* the loop for irreversible actions and *on* the loop elsewhere. `workbench.scenario` builds that,
+in miniature, on MCP. Slice 1 runs with **no LLM**: each agent's reasoning is plain, scripted Python, so
+every message is reproducible and you can watch the protocol.
+
+```powershell
+python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
+python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
+python -m workbench.scenario up                      # keep J2-J6 running (Ctrl+C) to explore them from the UI
+python -m workbench.scenario world                   # print the synthetic world as JSON
+```
+
+**Everything is synthetic** and marked `SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY` on every record and every
+tool result: fictional countries (Blueland, Redland, Grayland), a fictional 20 km grid instead of real
+coordinates, notional units, and generated mission names that always start `EX` (e.g. `EX HOLLOW LANTERN`).
+The world is generated from a seed, so the same code produces the same world anywhere, with no data files.
+
+**All-source feeds with data-quality ratings.** Reports cover HUMINT, SIGINT, GEOINT, MASINT and OSINT, each
+rated on the public Admiralty (NATO) scale: source reliability A-F and information credibility 1-6, plus
+collection time, second-hand flags, OSINT origin (for echoes) and influence indicators. Feed quality comes from
+J6: a cyber event has degraded the UAS-1 link, so its feed counts for less and it cannot be retasked. The world
+deliberately includes stale imagery, a second-hand HUMINT report, three OSINT items that are one story,
+a planted influence item and a contradicting report.
+
+**J2 fuses them** (`workbench/scenario/fusion.py`, every constant visible and notional):
+weight = reliability x credibility x freshness x second-hand penalty x feed health; echoes count once;
+suspected influence items are set aside and listed; likelihood uses the public ICD 203 words (*likely*,
+*very likely* ...); analytic confidence (low / moderate / high) depends on how many *independent*
+disciplines agree, whether a strong fresh report exists, and whether significant evidence points the other
+way. Every assessment lists its drivers and what would change it.
+
+**The agents.** Each directorate is its own MCP server on Streamable HTTP and an MCP client of the others:
+
+| Agent | Port | Tools |
+|---|---|---|
+| J2 intelligence | 8802 | `list_requirements`, `query_reports`, `get_feed_quality`, `assess_collection_gaps`, `retask_asset`, `all_source_assessment` |
+| J3 operations and fires | 8803 | `get_operational_picture`, `request_staff_estimates`, `nominate_for_engagement`, `decide_engagement` |
+| J4 contested logistics | 8804 | `list_supply_points`, `check_route_sustainment` |
+| J5 plans | 8805 | `get_plan`, `assess_plan_impact` |
+| J6 C4 and cyber | 8806 | `list_links`, `get_link_status`, `list_cyber_events` |
+
+HTTP is required here, not a preference: J3, J4 and J5 all ask J2 for assessments, and they must reach *the
+same* J2 to see its retasking (the `server_status` lesson). Each call carries a correlation ID and the
+caller's name in `_meta` (`io.github.mcp-workbench/correlationId`, `.../callerAgent`); agents pass the ID on,
+so the trace files of all six participants join into one chain:
+
+```
+  #  from  -> to    tool
+  ...
+ 10  HOST  -> J3    request_staff_estimates(nai_id=NAI-04)
+ 11  J3    -> J2      all_source_assessment(hypothesis_id=H-1)
+ 12  J2    -> J6        list_links()
+ 13  J3    -> J4      check_route_sustainment(route_id=BLUE-2)
+ 14  J4    -> J2        all_source_assessment(hypothesis_id=H-1)
+ ...
+```
+
+**The storyline:** J2 assesses a Redland forward logistics node at NAI-04 as *likely, moderate confidence*;
+finds the imagery gap (UAS-1 degraded); retasks UAS-2; reassesses *very likely, high confidence*; J3 gathers
+J2, J4 (convoy risk on Route BLUE-2) and J5 (decision point DP-2 met); J3 nominates the node; then **the run
+stops for a person**, who sees the evidence, the confidence drivers and the items set aside before deciding.
+
+**Human in and on the loop, enforced by the host** (`workbench/scenario/policy.py`). Read-only staff work runs
+automatically; retasking and nominating run with the operator notified (*on* the loop); recording an
+engagement decision does not run until a person has decided (*in* the loop). The policy is written by the
+host's operator: tool annotations are only a fallback, and an unknown tool that is not read-only needs a
+human (fail safe). J3 also refuses `decide_engagement` unless the request's `_meta` carries the matching
+human approval record. With no person available, the nomination simply stays pending. The decision is
+recorded and nothing else happens: no effects are simulated.
+
+Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
+each agent's log, `hops.txt` and `summary.json` (assessments, approvals, decision and who made it).
+
+Before you take this into a secure network, have your security officer review it. It is fictional and
+uses only public doctrine terms, but it does depict a notional staff workflow.
+
+---
+
 ## Dependencies and air-gap notes
 
 | | Packages | Why |
@@ -4396,11 +6269,12 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
+  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -4445,6 +6319,12 @@ format. Older VS Code builds in the enclave may only understand the second form.
   }
 }
 ```
+
+**Scenario slices.** Slice 1 (above) is scripted. Slice 2: a Scenario tab in the UI with swimlanes per
+directorate, live hops and an Approve/Reject control. Slice 3: model-driven agents through the week-3
+adapter, choosing their own tools inside the same host policy. Slice 4: an identity per agent and a gateway
+that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
+human approvals and a tamper-evident trace.
 
 **Week 3: an agent loop with a model toggle.** A host-side loop: `tools/list` → give the tools to a model →
 run each tool call with `tools/call` → return results → repeat. One thin adapter per provider translates the MCP tool shape:

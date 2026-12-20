@@ -25,7 +25,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 52 tests, about 10 seconds
+python -m pytest                                # 65 tests, about 15 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -224,6 +224,87 @@ your environment; that is a reason to be careful what any stdio tool returns.)
 
 ---
 
+## Synthetic directorate scenario: agents talking to agents
+
+In August 2026 DIA's chief AI officer described a combatant command where a collection-management agent
+talks to operations and fires (J3), contested logistics (J4), plans (J5) and C4/cyber (J6) agents, with a
+human *in* the loop for irreversible actions and *on* the loop elsewhere. `workbench.scenario` builds that,
+in miniature, on MCP. Slice 1 runs with **no LLM**: each agent's reasoning is plain, scripted Python, so
+every message is reproducible and you can watch the protocol.
+
+```powershell
+python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
+python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
+python -m workbench.scenario up                      # keep J2-J6 running (Ctrl+C) to explore them from the UI
+python -m workbench.scenario world                   # print the synthetic world as JSON
+```
+
+**Everything is synthetic** and marked `SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY` on every record and every
+tool result: fictional countries (Blueland, Redland, Grayland), a fictional 20 km grid instead of real
+coordinates, notional units, and generated mission names that always start `EX` (e.g. `EX HOLLOW LANTERN`).
+The world is generated from a seed, so the same code produces the same world anywhere, with no data files.
+
+**All-source feeds with data-quality ratings.** Reports cover HUMINT, SIGINT, GEOINT, MASINT and OSINT, each
+rated on the public Admiralty (NATO) scale: source reliability A-F and information credibility 1-6, plus
+collection time, second-hand flags, OSINT origin (for echoes) and influence indicators. Feed quality comes from
+J6: a cyber event has degraded the UAS-1 link, so its feed counts for less and it cannot be retasked. The world
+deliberately includes stale imagery, a second-hand HUMINT report, three OSINT items that are one story,
+a planted influence item and a contradicting report.
+
+**J2 fuses them** (`workbench/scenario/fusion.py`, every constant visible and notional):
+weight = reliability x credibility x freshness x second-hand penalty x feed health; echoes count once;
+suspected influence items are set aside and listed; likelihood uses the public ICD 203 words (*likely*,
+*very likely* ...); analytic confidence (low / moderate / high) depends on how many *independent*
+disciplines agree, whether a strong fresh report exists, and whether significant evidence points the other
+way. Every assessment lists its drivers and what would change it.
+
+**The agents.** Each directorate is its own MCP server on Streamable HTTP and an MCP client of the others:
+
+| Agent | Port | Tools |
+|---|---|---|
+| J2 intelligence | 8802 | `list_requirements`, `query_reports`, `get_feed_quality`, `assess_collection_gaps`, `retask_asset`, `all_source_assessment` |
+| J3 operations and fires | 8803 | `get_operational_picture`, `request_staff_estimates`, `nominate_for_engagement`, `decide_engagement` |
+| J4 contested logistics | 8804 | `list_supply_points`, `check_route_sustainment` |
+| J5 plans | 8805 | `get_plan`, `assess_plan_impact` |
+| J6 C4 and cyber | 8806 | `list_links`, `get_link_status`, `list_cyber_events` |
+
+HTTP is required here, not a preference: J3, J4 and J5 all ask J2 for assessments, and they must reach *the
+same* J2 to see its retasking (the `server_status` lesson). Each call carries a correlation ID and the
+caller's name in `_meta` (`io.github.mcp-workbench/correlationId`, `.../callerAgent`); agents pass the ID on,
+so the trace files of all six participants join into one chain:
+
+```
+  #  from  -> to    tool
+  ...
+ 10  HOST  -> J3    request_staff_estimates(nai_id=NAI-04)
+ 11  J3    -> J2      all_source_assessment(hypothesis_id=H-1)
+ 12  J2    -> J6        list_links()
+ 13  J3    -> J4      check_route_sustainment(route_id=BLUE-2)
+ 14  J4    -> J2        all_source_assessment(hypothesis_id=H-1)
+ ...
+```
+
+**The storyline:** J2 assesses a Redland forward logistics node at NAI-04 as *likely, moderate confidence*;
+finds the imagery gap (UAS-1 degraded); retasks UAS-2; reassesses *very likely, high confidence*; J3 gathers
+J2, J4 (convoy risk on Route BLUE-2) and J5 (decision point DP-2 met); J3 nominates the node; then **the run
+stops for a person**, who sees the evidence, the confidence drivers and the items set aside before deciding.
+
+**Human in and on the loop, enforced by the host** (`workbench/scenario/policy.py`). Read-only staff work runs
+automatically; retasking and nominating run with the operator notified (*on* the loop); recording an
+engagement decision does not run until a person has decided (*in* the loop). The policy is written by the
+host's operator: tool annotations are only a fallback, and an unknown tool that is not read-only needs a
+human (fail safe). J3 also refuses `decide_engagement` unless the request's `_meta` carries the matching
+human approval record. With no person available, the nomination simply stays pending. The decision is
+recorded and nothing else happens: no effects are simulated.
+
+Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
+each agent's log, `hops.txt` and `summary.json` (assessments, approvals, decision and who made it).
+
+Before you take this into a secure network, have your security officer review it. It is fictional and
+uses only public doctrine terms, but it does depict a notional staff workflow.
+
+---
+
 ## Dependencies and air-gap notes
 
 | | Packages | Why |
@@ -240,11 +321,12 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
+  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -289,6 +371,12 @@ format. Older VS Code builds in the enclave may only understand the second form.
   }
 }
 ```
+
+**Scenario slices.** Slice 1 (above) is scripted. Slice 2: a Scenario tab in the UI with swimlanes per
+directorate, live hops and an Approve/Reject control. Slice 3: model-driven agents through the week-3
+adapter, choosing their own tools inside the same host policy. Slice 4: an identity per agent and a gateway
+that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
+human approvals and a tamper-evident trace.
 
 **Week 3: an agent loop with a model toggle.** A host-side loop: `tools/list` → give the tools to a model →
 run each tool call with `tools/call` → return results → repeat. One thin adapter per provider translates the MCP tool shape:

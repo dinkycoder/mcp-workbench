@@ -40,6 +40,7 @@ TEST_FILES = [
     "tests/test_e2e_http.py",
     "tests/test_trace.py",
     "tests/test_server_status.py",
+    "tests/test_scenario.py",
     "tests/test_ui.py",
 ]
 
@@ -63,6 +64,14 @@ APPENDIX_FILES = [
     "workbench/trace/__init__.py",
     "workbench/trace/recorder.py",
     "workbench/trace/transport.py",
+    "workbench/scenario/__init__.py",
+    "workbench/scenario/world.py",
+    "workbench/scenario/fusion.py",
+    "workbench/scenario/agents.py",
+    "workbench/scenario/policy.py",
+    "workbench/scenario/vignette.py",
+    "workbench/scenario/hops.py",
+    "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
     "workbench/ui/app.py",
     "workbench/ui/static/index.html",
