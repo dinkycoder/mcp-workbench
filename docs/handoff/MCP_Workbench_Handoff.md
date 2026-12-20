@@ -35,7 +35,7 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **48 passed**.
+`python -m pytest` reports **52 passed**.
 
 ---
 
@@ -149,9 +149,10 @@ mcp-workbench/
     server/
       __init__.py
       __main__.py                python -m workbench.server --transport stdio|http
-      app.py                     MCPServer with the define_mcp_term tool
+      app.py                     MCPServer with define_mcp_term and server_status
       glossary.py                glossary loading, lookup, suggestions
       glossary.json              27 MCP terms
+      status.py                  ProcessStatus: per-process facts for server_status
     client/
       __init__.py
       __main__.py                python -m workbench.client (CLI)
@@ -178,6 +179,7 @@ mcp-workbench/
     test_e2e_stdio.py
     test_e2e_http.py
     test_trace.py
+    test_server_status.py
     test_ui.py
   traces/                        created at run time, gitignored
 ```
@@ -249,12 +251,13 @@ Expected output: `27 Streamable HTTP ['tools/call', 'tools/list', 'Tool']`, then
 
 ```text
 STAGE 3 - The MCP server.
-Goal: one MCPServer exposing the tool define_mcp_term over stdio or Streamable HTTP, selected by a CLI flag.
+Goal: one MCPServer exposing the tools define_mcp_term and server_status over stdio or Streamable HTTP,
+selected by a CLI flag.
 Create exactly as in the appendix:
-  workbench/server/__init__.py, workbench/server/app.py, workbench/server/__main__.py,
-  scripts/smoke_inmemory.py
+  workbench/server/__init__.py, workbench/server/status.py, workbench/server/app.py,
+  workbench/server/__main__.py, scripts/smoke_inmemory.py
 Requirements:
-- app.build_server() returns MCPServer("mcp-workbench-glossary", title=..., version=__version__,
+- app.build_server(transport="in-memory") returns MCPServer("mcp-workbench-glossary", title=..., version=__version__,
   instructions=..., log_level="WARNING").
 - The tool is registered with @mcp.tool(title="Define an MCP term", description=TOOL_DESCRIPTION,
   annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)).
@@ -263,6 +266,10 @@ Requirements:
 - It returns a pydantic model TermDefinition(term, category, definition, spec_reference, see_also),
   so the SDK generates outputSchema and structuredContent.
 - An unknown term raises ToolError(str(UnknownTermError)) so the model sees isError: true and suggestions.
+- server_status takes no arguments and returns ServerStatus(transport, process_id, started_at,
+  uptime_seconds, tool_calls_served, lifecycle) from one ProcessStatus per process. Every tool call
+  increments its thread-safe counter. It must never return user names, environment variables or paths.
+- __main__.py passes build_server(transport=args.transport) so server_status reports the real transport.
 - __main__.py: argparse flags --transport stdio|http (default stdio), --host 127.0.0.1, --port 8765,
   --path /mcp. stdio -> server.run(transport="stdio"). http -> warn_if_exposed(host), print the URL to
   STDERR, then server.run(transport="streamable-http", host=..., port=..., streamable_http_path=...).
@@ -279,7 +286,7 @@ Expected output:
 
 ```text
 protocol version: 2026-07-28
-tools: ['define_mcp_term']
+tools: ['define_mcp_term', 'server_status']
 stdio -> transport
 tool/cal -> isError: True
 ```
@@ -417,14 +424,15 @@ STAGE 7 - Full test suite.
 Goal: the acceptance suite in Section 7 passes.
 Create exactly as in Section 7 / the appendix:
   tests/conftest.py, tests/e2e_helpers.py, tests/test_e2e_stdio.py, tests/test_e2e_http.py,
-  tests/test_trace.py, tests/test_ui.py   (tests/__init__.py and tests/test_glossary.py exist from Stage 2)
+  tests/test_trace.py, tests/test_server_status.py, tests/test_ui.py
+  (tests/__init__.py and tests/test_glossary.py exist from Stage 2)
 Async tests use anyio's pytest plugin (installed with mcp) via @pytest.mark.anyio and an
 anyio_backend fixture returning "asyncio". Do NOT install pytest-asyncio.
 Run: python -m pytest
 If a test fails, fix the application code, not the test.
 ```
 
-Expected output ends with: `48 passed in N.NNs`
+Expected output ends with: `52 passed in N.NNs`
 
 ---
 
@@ -955,6 +963,98 @@ def test_classifies_message_shapes() -> None:
     assert resp["method"] == "tools/list"  # a response names the request it answers
 ```
 
+### `tests/test_server_status.py`
+
+```python
+"""server_status: identical code, different answers per transport.
+
+These tests pin down the lesson the tool teaches:
+
+* stdio: every connection launches a new server process, so the process ID
+  changes and the call count starts again at 1.
+* Streamable HTTP: every client reaches the same long-lived process, so the
+  process ID stays the same and the call count keeps rising.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from mcp import Client
+
+from workbench.client import connect
+from workbench.server.app import build_server
+from workbench.trace import TraceRecorder
+
+STATUS_KEYS = {"transport", "process_id", "started_at", "uptime_seconds", "tool_calls_served", "lifecycle"}
+
+
+async def status_of(client: Client) -> dict[str, Any]:
+    result = await client.call_tool("server_status", {})
+    assert result.is_error is False
+    assert result.structured_content is not None
+    assert set(result.structured_content) == STATUS_KEYS
+    return result.structured_content
+
+
+@pytest.mark.anyio
+async def test_status_schema_takes_no_arguments() -> None:
+    async with Client(build_server()) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        tool = tools["server_status"]
+        assert tool.input_schema.get("properties", {}) == {}
+        assert tool.input_schema.get("required", []) == []
+        assert tool.output_schema is not None
+        assert tool.description and "stdio" in tool.description
+
+
+@pytest.mark.anyio
+async def test_status_counts_every_tool_call() -> None:
+    async with Client(build_server()) as client:
+        first = await status_of(client)
+        assert first["transport"] == "in-memory"
+        assert first["tool_calls_served"] == 1
+        await client.call_tool("define_mcp_term", {"term": "host"})
+        second = await status_of(client)
+        assert second["tool_calls_served"] == 3
+        assert second["process_id"] == first["process_id"]
+
+
+@pytest.mark.anyio
+async def test_stdio_each_connection_gets_a_new_process(recorder: TraceRecorder) -> None:
+    async with connect("stdio", recorder) as client:
+        first = await status_of(client)
+        again = await status_of(client)
+    async with connect("stdio", recorder) as client:
+        second = await status_of(client)
+
+    assert first["transport"] == "stdio"
+    # Same connection: same process, count rises.
+    assert again["process_id"] == first["process_id"]
+    assert again["tool_calls_served"] == first["tool_calls_served"] + 1
+    # New connection: new process, count starts again.
+    assert second["process_id"] != first["process_id"]
+    assert first["tool_calls_served"] == 1
+    assert second["tool_calls_served"] == 1
+
+
+@pytest.mark.anyio
+async def test_http_clients_share_one_process(http_server_url: str, recorder: TraceRecorder) -> None:
+    async with connect("http", recorder, url=http_server_url) as client:
+        first = await status_of(client)
+    # A separate client, after the first one disconnected.
+    async with connect("http", recorder, url=http_server_url) as other:
+        second = await status_of(other)
+
+    assert first["transport"] == second["transport"] == "http"
+    assert second["process_id"] == first["process_id"]
+    assert second["started_at"] == first["started_at"]
+    # Other tests may share this server, so only require that the count kept rising.
+    assert second["tool_calls_served"] > first["tool_calls_served"]
+```
+
 ### `tests/test_ui.py`
 
 ```python
@@ -991,7 +1091,7 @@ def test_ui_page_and_api(ui_url: str) -> None:
         connected = http.post("/api/connect", json={"transport": "stdio"}).json()
         assert connected["connected"] is True
         assert connected["protocol_version"] == "2026-07-28"
-        assert [t["name"] for t in connected["tools"]] == ["define_mcp_term"]
+        assert [t["name"] for t in connected["tools"]] == ["define_mcp_term", "server_status"]
 
         called = http.post("/api/call", json={"name": "define_mcp_term", "arguments": {"term": "host"}}).json()
         assert called["result"]["structuredContent"]["term"] == "Host"
@@ -1166,7 +1266,7 @@ python-docx==1.2.0
 
 The package is split the same way MCP itself is split:
 
-* ``workbench.server`` - an MCP **server** exposing one tool.
+* ``workbench.server`` - an MCP **server** exposing two tools.
 * ``workbench.client`` - an MCP **client** that connects over stdio or HTTP.
 * ``workbench.trace``  - a wiretap that records every JSON-RPC message.
 * ``workbench.ui``     - a small web **host** that drives the client.
@@ -1263,7 +1363,8 @@ def port_is_open(host: str, port: int, timeout: float = 0.2) -> bool:
 ### `workbench/server/__init__.py`
 
 ```python
-"""MCP server side of the workbench: a glossary of MCP terms exposed as one tool."""
+"""MCP server side of the workbench: a glossary tool (define_mcp_term) and a
+transport-lifecycle tool (server_status)."""
 
 from workbench.server.app import build_server
 
@@ -1315,7 +1416,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    server = build_server()
+    # The transport label is what server_status reports back to clients.
+    server = build_server(transport=args.transport)
 
     if args.transport == "stdio":
         # Blocks until the client closes our stdin.
@@ -1345,7 +1447,7 @@ if __name__ == "__main__":
 ### `workbench/server/app.py`
 
 ```python
-"""The MCP server: one tool, ``define_mcp_term``.
+"""The MCP server: two tools, ``define_mcp_term`` and ``server_status``.
 
 MCP concepts demonstrated here
 ------------------------------
@@ -1361,6 +1463,9 @@ MCP concepts demonstrated here
 * Raising ``ToolError`` produces a tool result with ``isError: true`` whose
   text the model can read and act on (for example, retry with a suggestion).
   That is different from a JSON-RPC error, which means the *request* failed.
+* ``server_status`` is identical code on every transport, yet its answers differ:
+  over stdio each connection gets a fresh process, over HTTP every client shares
+  one. See ``workbench/server/status.py``.
 """
 
 from __future__ import annotations
@@ -1375,13 +1480,16 @@ from mcp.types import ToolAnnotations
 
 from workbench import PROTOCOL_VERSION, __version__
 from workbench.server.glossary import UnknownTermError, default_glossary
+from workbench.server.status import ProcessStatus
 
 SERVER_NAME = "mcp-workbench-glossary"
 
 INSTRUCTIONS = (
     "This server explains Model Context Protocol (MCP) vocabulary. "
     "Call define_mcp_term whenever a user asks what an MCP term, method, "
-    "header or field means, instead of answering from memory."
+    "header or field means, instead of answering from memory. "
+    "Call server_status to see which transport this server runs on and how long "
+    "its process has lived."
 )
 
 
@@ -1398,6 +1506,29 @@ TOOL_DESCRIPTION = (
 )
 
 
+STATUS_DESCRIPTION = (
+    "Report facts about this MCP server's own process: the transport it is served "
+    "over (stdio or http), its process ID, when it started, its uptime and how many "
+    "tool calls it has served, plus a sentence explaining that transport's "
+    "lifecycle. Use this when the user asks how stdio and Streamable HTTP differ, "
+    "whether the server was restarted, or whether several clients share one server. "
+    "Takes no arguments. Calling it counts as a tool call."
+)
+
+
+class ServerStatus(BaseModel):
+    """Structured result of ``server_status`` (becomes the tool's outputSchema)."""
+
+    transport: str = Field(description="Transport this process serves: stdio, http or in-memory.")
+    process_id: int = Field(description="Operating-system process ID of the server.")
+    started_at: str = Field(description="When this server process started (ISO 8601, UTC).")
+    uptime_seconds: float = Field(description="Seconds since this server process started.")
+    tool_calls_served: int = Field(
+        description="Tool calls this process has served so far, including this one, from every client."
+    )
+    lifecycle: str = Field(description="What the transport means for who owns this process and how long it lives.")
+
+
 class TermDefinition(BaseModel):
     """Structured result of ``define_mcp_term`` (becomes the tool's outputSchema)."""
 
@@ -1410,8 +1541,13 @@ class TermDefinition(BaseModel):
     see_also: list[str] = Field(description="Related terms that can also be looked up.")
 
 
-def build_server() -> MCPServer:
-    """Create the MCP server object. Transport-neutral: no host, no port here."""
+def build_server(transport: str = "in-memory") -> MCPServer:
+    """Create the MCP server object.
+
+    The tools are transport-neutral: no host or port here. ``transport`` is only
+    a label that ``server_status`` reports; ``python -m workbench.server`` passes
+    the value of its ``--transport`` flag.
+    """
     mcp = MCPServer(
         SERVER_NAME,
         title="MCP Workbench glossary",
@@ -1423,6 +1559,9 @@ def build_server() -> MCPServer:
     )
 
     glossary = default_glossary()
+    # One per process: over HTTP every client shares it, over stdio each
+    # connection launches a new process and therefore gets a new one.
+    status = ProcessStatus(transport)
 
     @mcp.tool(
         title="Define an MCP term",
@@ -1447,6 +1586,7 @@ def build_server() -> MCPServer:
         ],
     ) -> TermDefinition:
         """Look up ``term`` in the glossary (the model reads TOOL_DESCRIPTION, not this)."""
+        status.count_call()
         try:
             entry = glossary.lookup(term)
         except UnknownTermError as exc:
@@ -1458,6 +1598,24 @@ def build_server() -> MCPServer:
             definition=entry.definition,
             spec_reference=f"MCP specification {PROTOCOL_VERSION}, {entry.spec_section}",
             see_also=list(entry.see_also),
+        )
+
+    @mcp.tool(
+        title="Show server process status",
+        description=STATUS_DESCRIPTION,
+        # Not idempotent: every call raises tool_calls_served. Reads nothing outside the process.
+        annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=False, open_world_hint=False),
+    )
+    def server_status() -> ServerStatus:
+        """Report this process's transport, identity and call count."""
+        calls = status.count_call()
+        return ServerStatus(
+            transport=status.transport,
+            process_id=status.process_id,
+            started_at=status.started_at.isoformat(timespec="seconds"),
+            uptime_seconds=status.uptime_seconds,
+            tool_calls_served=calls,
+            lifecycle=status.lifecycle,
         )
 
     return mcp
@@ -1832,6 +1990,92 @@ def default_glossary() -> Glossary:
     }
   ]
 }
+```
+
+### `workbench/server/status.py`
+
+```python
+"""Process-level facts behind the ``server_status`` tool.
+
+Why this exists
+---------------
+The same server code runs over stdio and Streamable HTTP, so the tools look
+identical. What differs is *who owns the server process and how long it
+lives*:
+
+* **stdio**: the client launches the server as a child process. One client per
+  process; the process (and everything it remembers) ends when the client
+  disconnects. Reconnect and you get a new process.
+* **Streamable HTTP**: the server is started on its own and outlives any one
+  connection. Every client that reaches the URL talks to the *same* process
+  and sees the same in-memory state.
+
+Spec revision 2026-07-28 made the *protocol* stateless (no initialize
+handshake, no ``Mcp-Session-Id``). That does not make the *server* stateless:
+a process can still keep application data, such as the call counter below.
+Over HTTP that data is shared by every client; over stdio it is private to the
+one client that launched the process.
+
+Only harmless facts are reported: no user names, environment variables or file
+paths, because tool results are sent to the language model.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from datetime import datetime, timezone
+
+# Plain-language lifecycle per transport, returned with every status so a
+# reader (person or model) can interpret the numbers.
+LIFECYCLE: dict[str, str] = {
+    "stdio": (
+        "Launched by this client as a child process. Only this client can reach it, "
+        "and it exits when the client disconnects, so every new connection starts a "
+        "new process with a new process_id and a call count that starts again at 1."
+    ),
+    "http": (
+        "Started on its own and listening on a URL. It outlives individual "
+        "connections and serves every client that reaches the URL, so process_id "
+        "stays the same and tool_calls_served keeps rising across connections and "
+        "clients."
+    ),
+    "in-memory": (
+        "Running inside the client's own process (used by tests and the smoke "
+        "script). No transport boundary at all."
+    ),
+}
+
+
+class ProcessStatus:
+    """Counts tool calls served by this server process. Thread-safe.
+
+    The SDK may run synchronous tools in worker threads, so the counter is
+    guarded by a lock.
+    """
+
+    def __init__(self, transport: str) -> None:
+        self.transport = transport
+        self.process_id = os.getpid()
+        self.started_at = datetime.now(timezone.utc)
+        self._started_monotonic = time.monotonic()
+        self._lock = threading.Lock()
+        self._calls = 0
+
+    def count_call(self) -> int:
+        """Record one tool call and return the running total."""
+        with self._lock:
+            self._calls += 1
+            return self._calls
+
+    @property
+    def uptime_seconds(self) -> float:
+        return round(time.monotonic() - self._started_monotonic, 3)
+
+    @property
+    def lifecycle(self) -> str:
+        return LIFECYCLE.get(self.transport, "Unknown transport.")
 ```
 
 ### `workbench/client/__init__.py`
@@ -3516,6 +3760,7 @@ TEST_FILES = [
     "tests/test_e2e_stdio.py",
     "tests/test_e2e_http.py",
     "tests/test_trace.py",
+    "tests/test_server_status.py",
     "tests/test_ui.py",
 ]
 
@@ -3532,6 +3777,7 @@ APPENDIX_FILES = [
     "workbench/server/app.py",
     "workbench/server/glossary.py",
     "workbench/server/glossary.json",
+    "workbench/server/status.py",
     "workbench/client/__init__.py",
     "workbench/client/__main__.py",
     "workbench/client/connection.py",
@@ -3935,7 +4181,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 48 tests, about 10 seconds
+python -m pytest                                # 52 tests, about 10 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -3954,6 +4200,11 @@ python -m workbench.client --transport http --url http://127.0.0.1:8765/mcp --tr
 ```
 
 `--trace` prints every message (to stderr) as it is sent or received.
+
+The server command and `python -m workbench` both keep running in the window that started them
+(press `Ctrl+C` to stop), so that window gives you no prompt back. Run each in its own PowerShell
+window or tab (Windows Terminal: `Ctrl+Shift+T`), or let the UI start the HTTP server for you with
+**Start local HTTP server**.
 
 ---
 
@@ -4082,6 +4333,53 @@ when to use it, what comes back and how to recover from an error.
 
 ---
 
+## The `server_status` tool: why stdio and HTTP differ
+
+Both transports serve the same tools, so the tool list alone cannot show the difference. What differs
+is **who owns the server process and how long it lives**. `server_status` makes that visible. It takes
+no arguments and returns:
+
+| Field | Meaning |
+|---|---|
+| `transport` | `stdio` or `http` (the server's `--transport` flag) |
+| `process_id` | the server's operating-system process ID |
+| `started_at`, `uptime_seconds` | when this server process started, and how long ago |
+| `tool_calls_served` | tool calls this process has served, from every client, including this one |
+| `lifecycle` | one sentence explaining what the transport means for the process |
+
+**Try it in the UI** (one window is enough):
+
+1. Choose **Streamable HTTP**, press **Start local HTTP server**, then **Connect**. Pick `server_status`
+   and press **Run** twice. `tool_calls_served` goes 1, 2.
+2. **Disconnect** and **Connect** again, then **Run**. Same `process_id`, and the count carries on at 3:
+   the server outlived the connection.
+3. From a second PowerShell window, call it as a different client. The count is now 4: both clients
+   share one process.
+
+   ```powershell
+   python -m workbench.client --transport http --url http://127.0.0.1:8765/mcp call server_status
+   ```
+4. Switch to **stdio** and repeat. Every **Connect** launches a new server process: a new `process_id`,
+   and `tool_calls_served` starts again at 1. Nobody else can reach that process.
+
+| | stdio | Streamable HTTP |
+|---|---|---|
+| Who starts the server | the client, as a child process | you (or the UI's button), on its own |
+| Clients per server process | exactly one | any number that can reach the URL |
+| Lifetime | ends when the client disconnects | outlives every connection |
+| In-memory data | private to one client, lost on disconnect | shared by every client |
+
+Spec 2026-07-28 made the **protocol** stateless: no `initialize` handshake, no `Mcp-Session-Id`.
+That does not make the **server** stateless. A process can still keep data, such as this counter.
+Over HTTP that data is shared by every client, so anything per-user must be keyed by the caller
+(week 5 adds authorization for that). Over stdio it is private by construction.
+
+The tool reports only harmless facts. It never returns user names, environment variables or file
+paths, because a tool result is sent to the language model. (A stdio server runs as you and inherits
+your environment; that is a reason to be careful what any stdio tool returns.)
+
+---
+
 ## Dependencies and air-gap notes
 
 | | Packages | Why |
@@ -4097,12 +4395,13 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 ```
 workbench/
   __init__.py  __main__.py  netutil.py
-  server/   __main__.py  app.py  glossary.py  glossary.json
+  server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
-tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py  test_ui.py
-scripts/    build_handoff.py
+tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
+            test_server_status.py  test_ui.py
+scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
 

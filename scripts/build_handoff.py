@@ -39,6 +39,7 @@ TEST_FILES = [
     "tests/test_e2e_stdio.py",
     "tests/test_e2e_http.py",
     "tests/test_trace.py",
+    "tests/test_server_status.py",
     "tests/test_ui.py",
 ]
 
@@ -55,6 +56,7 @@ APPENDIX_FILES = [
     "workbench/server/app.py",
     "workbench/server/glossary.py",
     "workbench/server/glossary.json",
+    "workbench/server/status.py",
     "workbench/client/__init__.py",
     "workbench/client/__main__.py",
     "workbench/client/connection.py",

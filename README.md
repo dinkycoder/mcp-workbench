@@ -25,7 +25,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 48 tests, about 10 seconds
+python -m pytest                                # 52 tests, about 10 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -44,6 +44,11 @@ python -m workbench.client --transport http --url http://127.0.0.1:8765/mcp --tr
 ```
 
 `--trace` prints every message (to stderr) as it is sent or received.
+
+The server command and `python -m workbench` both keep running in the window that started them
+(press `Ctrl+C` to stop), so that window gives you no prompt back. Run each in its own PowerShell
+window or tab (Windows Terminal: `Ctrl+Shift+T`), or let the UI start the HTTP server for you with
+**Start local HTTP server**.
 
 ---
 
@@ -172,6 +177,53 @@ when to use it, what comes back and how to recover from an error.
 
 ---
 
+## The `server_status` tool: why stdio and HTTP differ
+
+Both transports serve the same tools, so the tool list alone cannot show the difference. What differs
+is **who owns the server process and how long it lives**. `server_status` makes that visible. It takes
+no arguments and returns:
+
+| Field | Meaning |
+|---|---|
+| `transport` | `stdio` or `http` (the server's `--transport` flag) |
+| `process_id` | the server's operating-system process ID |
+| `started_at`, `uptime_seconds` | when this server process started, and how long ago |
+| `tool_calls_served` | tool calls this process has served, from every client, including this one |
+| `lifecycle` | one sentence explaining what the transport means for the process |
+
+**Try it in the UI** (one window is enough):
+
+1. Choose **Streamable HTTP**, press **Start local HTTP server**, then **Connect**. Pick `server_status`
+   and press **Run** twice. `tool_calls_served` goes 1, 2.
+2. **Disconnect** and **Connect** again, then **Run**. Same `process_id`, and the count carries on at 3:
+   the server outlived the connection.
+3. From a second PowerShell window, call it as a different client. The count is now 4: both clients
+   share one process.
+
+   ```powershell
+   python -m workbench.client --transport http --url http://127.0.0.1:8765/mcp call server_status
+   ```
+4. Switch to **stdio** and repeat. Every **Connect** launches a new server process: a new `process_id`,
+   and `tool_calls_served` starts again at 1. Nobody else can reach that process.
+
+| | stdio | Streamable HTTP |
+|---|---|---|
+| Who starts the server | the client, as a child process | you (or the UI's button), on its own |
+| Clients per server process | exactly one | any number that can reach the URL |
+| Lifetime | ends when the client disconnects | outlives every connection |
+| In-memory data | private to one client, lost on disconnect | shared by every client |
+
+Spec 2026-07-28 made the **protocol** stateless: no `initialize` handshake, no `Mcp-Session-Id`.
+That does not make the **server** stateless. A process can still keep data, such as this counter.
+Over HTTP that data is shared by every client, so anything per-user must be keyed by the caller
+(week 5 adds authorization for that). Over stdio it is private by construction.
+
+The tool reports only harmless facts. It never returns user names, environment variables or file
+paths, because a tool result is sent to the language model. (A stdio server runs as you and inherits
+your environment; that is a reason to be careful what any stdio tool returns.)
+
+---
+
 ## Dependencies and air-gap notes
 
 | | Packages | Why |
@@ -187,12 +239,13 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 ```
 workbench/
   __init__.py  __main__.py  netutil.py
-  server/   __main__.py  app.py  glossary.py  glossary.json
+  server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
-tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py  test_ui.py
-scripts/    build_handoff.py
+tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
+            test_server_status.py  test_ui.py
+scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
 
