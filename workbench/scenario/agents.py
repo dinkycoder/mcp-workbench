@@ -74,10 +74,11 @@ def correlation_of(ctx: Context) -> str | None:
 class Peers:
     """This agent's MCP connections to the other directorates."""
 
-    def __init__(self, role: str, urls: dict[str, str], recorder: TraceRecorder) -> None:
+    def __init__(self, role: str, urls: dict[str, str], recorder: TraceRecorder, signer: Any = None) -> None:
         self.role = role
         self.urls = urls
         self.recorder = recorder
+        self.signer = signer  # slice 4a: signs each call as this agent (None without the gateway)
 
     async def call(self, ctx: Context, peer: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call ``peer``'s ``tool`` and return its product's ``data``."""
@@ -86,7 +87,7 @@ class Peers:
             raise ToolError(f"{self.role} has no connection configured for {peer}.")
         meta = {CORRELATION_KEY: correlation_of(ctx) or "uncorrelated", CALLER_KEY: self.role}
         try:
-            async with connect("http", self.recorder, url=url) as client:
+            async with connect("http", self.recorder, url=url, signer=self.signer) as client:
                 result = await client.call_tool(tool, arguments or {}, meta=meta)
         except ToolError:
             raise
@@ -454,8 +455,9 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
 BUILDERS = {"J2": build_j2, "J3": build_j3, "J4": build_j4, "J5": build_j5, "J6": build_j6}
 
 
-def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder) -> MCPServer:
+def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder,
+                signer: Any = None) -> MCPServer:
     """Build one directorate's MCP server, wired to its peers."""
     if role not in BUILDERS:
         raise ValueError(f"Unknown role {role!r}; expected one of {', '.join(BUILDERS)}")
-    return BUILDERS[role](world, Peers(role, peer_urls, recorder))
+    return BUILDERS[role](world, Peers(role, peer_urls, recorder, signer))

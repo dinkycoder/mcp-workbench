@@ -30,8 +30,9 @@ import anyio
 import anyio.abc
 
 from workbench import DEFAULT_HOST
-from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
-from workbench.scenario.processes import AgentStartError, agent_url, start_agents, stop_agents
+from workbench.scenario import DEFAULT_GATEWAY_PORT, DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.probes import run_probes
+from workbench.scenario.processes import AgentStartError, Launch, launch, stop_agents
 from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import LLMConfig, LLMConfigError
@@ -64,6 +65,8 @@ class ScenarioRunner:
         self.urls: dict[str, str] = {}
         self.host: Host | None = None
         self.driver = "scripted"
+        self.launch: Launch | None = None
+        self.probe = False
         self.config: LLMConfig | None = None
         self._decided = anyio.Event()
         self._choice: Choice = None
@@ -85,6 +88,7 @@ class ScenarioRunner:
             "decision": self.decision,
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
+            "gateway": self.launch.gateway_port if self.launch else None,
             "driver": self.driver,
             "model": model_settings(),
         }
@@ -99,7 +103,8 @@ class ScenarioRunner:
         return hops
 
     async def start(self, task_group: anyio.abc.TaskGroup, ports: dict[str, int] | None = None,
-                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted") -> None:
+                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted",
+                    gateway: bool = True, probe: bool = False, gateway_port: int = DEFAULT_GATEWAY_PORT) -> None:
         if self.status in ("starting", "running", "awaiting_decision"):
             raise RuntimeError("A scenario run is already in progress. Stop it first.")
         if driver not in ("scripted", "model"):
@@ -111,20 +116,23 @@ class ScenarioRunner:
         await self.stop(final_status="idle")
         ports = {**DEFAULT_PORTS, **(ports or {})}
         self._reset()
-        self.driver, self.config = driver, config
+        self.driver, self.config, self.probe = driver, config, probe and gateway
         self.status = "starting"
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = self.trace_root / stamp
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.urls = {r: agent_url(host, p) for r, p in ports.items()}
-        self.say(f"Starting J2-J6 on ports {', '.join(str(ports[r]) for r in ROLES)}...")
+        where = f" behind the gateway on port {gateway_port}" if gateway else ""
+        self.say(f"Starting J2-J6 on ports {', '.join(str(ports[r]) for r in ROLES)}{where}...")
         try:
-            self._procs = await anyio.to_thread.run_sync(start_agents, host, ports, seed, self.run_dir)
+            self.launch = await anyio.to_thread.run_sync(
+                launch, host, ports, seed, self.run_dir, gateway_port if gateway else None)
+            self._procs = self.launch.procs
+            self.urls = self.launch.urls
         except AgentStartError as exc:
             self.status, self.error = "failed", str(exc)
             self.say(f"Could not start the agents: {exc}")
             raise RuntimeError(str(exc)) from exc
-        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide)
+        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer)
         self.status = "running"
         task_group.start_soon(self._run)
 
@@ -181,8 +189,17 @@ class ScenarioRunner:
                     self.summary = await run_model_vignette(self.host, self.config,
                                                             self.run_dir / "MODEL" / "transcript.jsonl")
                 self.summary["approvals"] = self.host.approvals
+                if self.probe and self.launch is not None:
+                    self.summary["probes"] = await run_probes(
+                        self.urls, self.launch.direct_urls, self.launch.keys, self.host.correlation_id,
+                        self.run_dir / "PROBE", self.say, self.run_dir / "GATEWAY" / "decisions.jsonl")
                 self.status = "finished"
-                self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
+                if self.launch is not None and self.launch.gateway_port:
+                    self.say("Run finished. The agents are still up behind the gateway. The Workbench tab is an unsigned "
+                             "client, so the gateway refuses it (HTTP 403); start without the gateway to call tools "
+                             "by hand. Press Stop when done.")
+                else:
+                    self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
             except Exception as exc:  # noqa: BLE001 - shown in the UI
                 self.status, self.error = "failed", f"{type(exc).__name__}: {exc}"
                 self.say(f"Run failed: {self.error}")

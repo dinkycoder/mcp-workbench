@@ -41,6 +41,7 @@ def make_transport(
     *,
     url: str | None = None,
     stdio_params: StdioServerParameters | None = None,
+    signer: Any = None,
 ) -> Any:
     """Return a traced SDK transport for ``Client``. Nothing connects until ``async with``."""
     if transport == "stdio":
@@ -48,7 +49,7 @@ def make_transport(
     if transport == "http":
         if not url:
             raise ValueError("The http transport needs a URL, e.g. http://127.0.0.1:8765/mcp")
-        return traced_http(recorder, url)
+        return traced_http(recorder, url, signer)
     raise ValueError(f"Unknown transport {transport!r}; use 'stdio' or 'http'.")
 
 
@@ -60,9 +61,13 @@ async def connect(
     url: str | None = None,
     stdio_params: StdioServerParameters | None = None,
     read_timeout_seconds: float = 30.0,
+    signer: Any = None,
 ) -> AsyncIterator[Client]:
-    """Open a traced MCP connection and yield the connected ``Client``."""
-    target = make_transport(transport, recorder, url=url, stdio_params=stdio_params)
+    """Open a traced MCP connection and yield the connected ``Client``.
+
+    ``signer`` (HTTP only) signs each request; see ``workbench.scenario.identity``.
+    """
+    target = make_transport(transport, recorder, url=url, stdio_params=stdio_params, signer=signer)
     async with Client(target, client_info=CLIENT_INFO, read_timeout_seconds=read_timeout_seconds) as client:
         yield client
 

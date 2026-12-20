@@ -117,6 +117,11 @@
         <label><input type="radio" name="scn-driver" value="model"> A model, through the same approval gate</label>
         <p id="scn-model" class="hint"></p>
       </fieldset>
+      <fieldset class="driver">
+        <legend>Zero trust (slice 4a)</legend>
+        <label><input type="checkbox" id="scn-gateway" checked> Signed identities and a policy gateway (port 8800)</label>
+        <label><input type="checkbox" id="scn-probe"> Afterwards, probe the gateway with calls it must refuse</label>
+      </fieldset>
       <div class="row">
         <button id="scn-start" type="button">Start scenario</button>
         <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>

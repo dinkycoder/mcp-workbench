@@ -48,11 +48,20 @@ class ToolFailed(RuntimeError):
     pass
 
 
+def describe_failure(exc: BaseException) -> str:
+    """One readable line from a (possibly grouped) transport failure."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(describe_failure(e) for e in exc.exceptions)
+    return f"{type(exc).__name__}: {exc}"
+
+
 class Host:
     """The operator console: calls directorates and enforces the approval policy."""
 
-    def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider) -> None:
+    def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider,
+                 signer: Any = None) -> None:
         self.urls = urls
+        self.signer = signer  # slice 4a: signs every call as HOST (None without the gateway)
         self.recorder = TraceRecorder(trace_dir=trace_dir)
         self.correlation_id = f"run-{uuid.uuid4().hex[:8]}"
         self.say = say
@@ -63,13 +72,15 @@ class Host:
 
     async def call(self, role: str, tool: str, arguments: dict[str, Any], extra_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         meta = {CORRELATION_KEY: self.correlation_id, CALLER_KEY: "HOST", **(extra_meta or {})}
-        async with connect("http", self.recorder, url=self.urls[role]) as client:
-            if role not in self._annotations:
-                listed = await client.list_tools()
-                self._annotations[role] = {t.name: t.annotations for t in listed.tools}
-            mode, why = mode_for(tool, self._annotations[role].get(tool))
-            self._gate(role, tool, arguments, mode, why, extra_meta)
-            result = await client.call_tool(tool, arguments, meta=meta)
+        if role not in self._annotations:
+            await self.list_tools(role)
+        mode, why = mode_for(tool, self._annotations[role].get(tool))
+        self._gate(role, tool, arguments, mode, why, extra_meta)
+        try:
+            async with connect("http", self.recorder, url=self.urls[role], signer=self.signer) as client:
+                result = await client.call_tool(tool, arguments, meta=meta)
+        except Exception as exc:  # noqa: BLE001 - e.g. refused by the gateway (HTTP 403)
+            raise ToolFailed(f"{role}.{tool}: {describe_failure(exc)}") from exc
         if result.is_error or not result.structured_content:
             text = " ".join(b.text for b in result.content if isinstance(b, TextContent))
             raise ToolFailed(f"{role}.{tool}: {text}")
@@ -79,7 +90,7 @@ class Host:
 
     async def list_tools(self, role: str) -> list[Any]:
         """``tools/list`` on one directorate (also caches its annotations for the gate)."""
-        async with connect("http", self.recorder, url=self.urls[role]) as client:
+        async with connect("http", self.recorder, url=self.urls[role], signer=self.signer) as client:
             listed = await client.list_tools()
         self._annotations[role] = {t.name: t.annotations for t in listed.tools}
         return list(listed.tools)

@@ -361,7 +361,7 @@ function buildLaneHead(roles) {
 function hopRow(hop, n, fresh) {
   const from = LANES.indexOf(hop.from);
   const to = LANES.indexOf(hop.to);
-  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (fresh ? " fresh" : ""));
+  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (hop.refused ? " refused" : "") + (fresh ? " fresh" : ""));
   row.setAttribute("role", "listitem");
   row.append(el("span", "num", String(n)));
   LANES.forEach((_, i) => {
@@ -380,8 +380,13 @@ function hopRow(hop, n, fresh) {
   bar.append(el("span", "label", `${hop.tool}(${args})`));
   if (hop.mode === "human_on_loop") bar.append(el("span", "badge mode-on", "human on the loop"));
   if (hop.mode === "human_in_loop") bar.append(el("span", "badge mode-in", "human in the loop"));
-  if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
-  bar.title = `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
+  if (hop.refused) {
+    bar.append(el("span", "badge error", "refused"));
+    bar.append(el("span", "sr-only", ` by the gateway: ${hop.reason}`));
+  }
+  else if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
+  bar.title = hop.refused ? `${hop.from} → ${hop.to}  ${hop.tool}: refused (${hop.reason})`
+    : `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
   row.append(bar);
   return row;
 }
@@ -509,7 +514,9 @@ $("scn-start").addEventListener("click", async () => {
   $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
   try {
     const driver = document.querySelector('input[name="scn-driver"]:checked').value;
-    renderScenario(await api("/api/scenario/start", { driver }));
+    const gateway = $("scn-gateway").checked;
+    const probe = gateway && $("scn-probe").checked;
+    renderScenario(await api("/api/scenario/start", { driver, gateway, probe }));
     setScnMessage("");
   } catch (e) {
     setScnMessage(e.message, true);

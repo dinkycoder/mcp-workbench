@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from workbench import DEFAULT_MCP_PATH
 from workbench.netutil import port_is_open
@@ -38,32 +40,70 @@ class AgentStartError(RuntimeError):
     """The directorate agents could not be started."""
 
 
-def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None) -> list[subprocess.Popen[bytes]]:
-    """Start one process per directorate and wait until all are listening."""
-    busy = [f"{r}:{p}" for r, p in ports.items() if port_is_open(host, p)]
+def gateway_url(base: str, role: str) -> str:
+    """An agent's address behind the gateway, e.g. http://127.0.0.1:8800/J2/mcp."""
+    return f"{base}/{role}{DEFAULT_MCP_PATH}"
+
+
+def _spawn(name: str, args: list[str], env: dict[str, str], run_dir: Path | None) -> subprocess.Popen[bytes]:
+    if run_dir is None:
+        return subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The child inherits its own handle; close ours at once so Windows can
+    # later delete or move the run directory.
+    with open(run_dir / f"{name}.log", "wb") as log:
+        return subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log)
+
+
+def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None, *,
+                 gateway_port: int | None = None, keys: dict[str, bytes] | None = None,
+                 ) -> list[subprocess.Popen[bytes]]:
+    """Start one process per directorate (and the gateway, if asked) and wait until all listen.
+
+    With ``gateway_port`` (slice 4a), each agent gets only its own key and the
+    gateway's verification key, reaches its peers through the gateway, and
+    accepts only gateway-forwarded requests; the gateway gets every key.
+    """
+    from workbench.scenario.identity import ENV_AGENT_KEY, ENV_ALL_KEYS, ENV_GATEWAY_KEY, GATEWAY, keys_to_env
+
+    listen = dict(ports)
+    if gateway_port is not None:
+        if keys is None:
+            raise ValueError("a gateway needs the participants' keys")
+        listen[GATEWAY] = gateway_port
+    busy = [f"{r}:{p}" for r, p in listen.items() if port_is_open(host, p)]
     if busy:
         raise AgentStartError(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or choose other ports.")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
+    base_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
     port_arg = ",".join(f"{r}={p}" for r, p in ports.items())
-    procs = []
+    procs: list[subprocess.Popen[bytes]] = []
+    names: list[str] = []
     for role in ROLES:
         args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
                 "--ports", port_arg, "--seed", str(seed)]
-        if run_dir is None:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-            continue
-        args += ["--trace-dir", str(run_dir / role)]
-        # The child inherits its own handle; close ours at once so Windows can
-        # later delete or move the run directory.
-        with open(run_dir / f"{role}.log", "wb") as log:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log))
+        env = dict(base_env)
+        if gateway_port is not None:
+            assert keys is not None
+            args += ["--gateway", f"http://{host}:{gateway_port}"]
+            env[ENV_AGENT_KEY] = keys[role].hex()
+            env[ENV_GATEWAY_KEY] = keys[GATEWAY].hex()
+        if run_dir is not None:
+            args += ["--trace-dir", str(run_dir / role)]
+        procs.append(_spawn(role, args, env, run_dir))
+        names.append(role)
+    if gateway_port is not None:
+        assert keys is not None
+        args = [sys.executable, "-m", "workbench.scenario", "gateway", "--host", host, "--port", str(gateway_port),
+                "--ports", port_arg]
+        if run_dir is not None:
+            args += ["--trace-dir", str(run_dir / GATEWAY)]
+        procs.append(_spawn(GATEWAY, args, {**base_env, ENV_ALL_KEYS: keys_to_env(keys)}, run_dir))
+        names.append(GATEWAY)
     deadline = time.monotonic() + 30
-    for role, proc in zip(ROLES, procs):
-        while not port_is_open(host, ports[role]):
+    for name, proc in zip(names, procs):
+        while not port_is_open(host, listen[name]):
             if proc.poll() is not None or time.monotonic() > deadline:
                 stop_agents(procs)
-                raise AgentStartError(f"{role} agent failed to start on port {ports[role]}; see its log.")
+                raise AgentStartError(f"{name} failed to start on port {listen[name]}; see its log.")
             time.sleep(0.1)
     return procs
 
@@ -76,3 +116,41 @@ def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@dataclass
+class Launch:
+    """A running set of agents: processes, the URLs callers should use, and keys.
+
+    ``urls`` go through the gateway when there is one; ``direct_urls`` are the
+    agents' own ports. ``keys`` stay in this process's memory only.
+    """
+
+    procs: list[subprocess.Popen[bytes]]
+    urls: dict[str, str]
+    direct_urls: dict[str, str]
+    gateway_port: int | None = None
+    keys: dict[str, bytes] = field(default_factory=dict, repr=False)
+
+    @property
+    def host_signer(self) -> Any:
+        from workbench.scenario.identity import Signer
+
+        return Signer("HOST", self.keys["HOST"]) if self.keys else None
+
+    def stop(self) -> None:
+        stop_agents(self.procs)
+
+
+def launch(host: str, ports: dict[str, int], seed: int, run_dir: Path | None,
+           gateway_port: int | None = None) -> Launch:
+    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a)."""
+    direct = {r: agent_url(host, p) for r, p in ports.items()}
+    if gateway_port is None:
+        return Launch(start_agents(host, ports, seed, run_dir), direct, direct)
+    from workbench.scenario.identity import generate_keys
+
+    keys = generate_keys(["HOST", *ROLES])
+    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys)
+    urls = {r: gateway_url(f"http://{host}:{gateway_port}", r) for r in ports}
+    return Launch(procs, urls, direct, gateway_port, keys)

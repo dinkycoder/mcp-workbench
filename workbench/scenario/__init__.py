@@ -36,3 +36,4 @@ CORRELATION_KEY = META_PREFIX + "correlationId"
 CALLER_KEY = META_PREFIX + "callerAgent"
 
 DEFAULT_SEED = 7
+DEFAULT_GATEWAY_PORT = 8800  # slice 4a: the policy gateway in front of J2-J6

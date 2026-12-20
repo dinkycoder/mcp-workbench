@@ -243,7 +243,8 @@ def test_ui_scenario_model_driver(ui_url: str) -> None:
         snap = http.get("/api/scenario").json()
         assert snap["model"]["ok"] is True and "api_key" not in json.dumps(snap["model"]).replace("api_key_env", "")
 
-        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model"})
+        assert http.post("/api/scenario/start", json={"driver": "model", "probe": "yes"}).status_code == 400
+        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model", "probe": True})
         assert started.status_code == 200, started.text
         deadline = time.monotonic() + 60
         while (snap := http.get("/api/scenario").json())["status"] != "awaiting_decision":
@@ -262,4 +263,8 @@ def test_ui_scenario_model_driver(ui_url: str) -> None:
             time.sleep(0.2)
         assert snap["summary"]["decision"] is None
         assert Path(snap["run_dir"], "MODEL", "transcript.jsonl").is_file()
+        # Slice 4a: the run went through the gateway, and the probes were refused.
+        assert snap["gateway"] == 8800
+        assert all(p["refused"] for p in snap["summary"]["probes"])
+        assert [h["tool"] for h in snap["hops"] if h["refused"]] == ["retask_asset", "retask_asset"]
         http.post("/api/scenario/stop", json={})

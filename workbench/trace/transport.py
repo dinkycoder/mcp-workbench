@@ -196,7 +196,9 @@ class HttpCorrelator:
 
 def _redact(headers: dict[str, str]) -> dict[str, str]:
     """Never write credentials into a trace file."""
-    secret = {"authorization", "cookie", "proxy-authorization"}
+    # The scenario's request signatures (slice 4a) are credentials too.
+    secret = {"authorization", "cookie", "proxy-authorization",
+              "x-workbench-signature", "x-workbench-gateway-signature"}
     return {k: ("<redacted>" if k.lower() in secret else v) for k, v in headers.items()}
 
 
@@ -239,12 +241,18 @@ async def traced_stdio(
 
 
 @asynccontextmanager
-async def traced_http(recorder: TraceRecorder, url: str) -> AsyncIterator[tuple[Any, Any]]:
-    """A Streamable HTTP transport whose traffic and headers are recorded."""
+async def traced_http(recorder: TraceRecorder, url: str, signer: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+    """A Streamable HTTP transport whose traffic and headers are recorded.
+
+    ``signer`` is an optional httpx2 request hook that adds identity headers
+    (the scenario's slice 4a). It runs first, so the trace shows the headers
+    exactly as sent, with the signature redacted.
+    """
     correlator = HttpCorrelator(recorder)
+    request_hooks = [signer, correlator.on_request] if signer else [correlator.on_request]
     async with httpx2.AsyncClient(
         timeout=HTTP_TIMEOUT,
-        event_hooks={"request": [correlator.on_request], "response": [correlator.on_response]},
+        event_hooks={"request": request_hooks, "response": [correlator.on_response]},
     ) as http_client:
         inner = streamable_http_client(url, http_client=http_client)
         # Outgoing messages are recorded by the request hook (with headers),

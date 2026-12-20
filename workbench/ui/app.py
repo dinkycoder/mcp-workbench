@@ -19,7 +19,7 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
     GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
-    POST /api/scenario/start    {"ports": {...}, "driver": "scripted"|"model"}  (both optional) start the run
+    POST /api/scenario/start    {"ports", "driver": "scripted"|"model", "gateway": bool, "probe": bool}  (all optional)
     POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
     POST /api/scenario/stop     stop the run and the agents
 
@@ -339,11 +339,14 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             driver = body.get("driver") or "scripted"
             if driver not in ("scripted", "model"):
                 raise ValueError("driver must be scripted or model")
+            gateway, probe = body.get("gateway", True), body.get("probe", False)
+            if not isinstance(gateway, bool) or not isinstance(probe, bool):
+                raise ValueError("gateway and probe must be true or false")
         except (ValueError, TypeError) as exc:
             return _error(str(exc))
         assert state.task_group is not None
         try:
-            await runner.start(state.task_group, ports, driver=driver)
+            await runner.start(state.task_group, ports, driver=driver, gateway=gateway, probe=probe)
         except ValueError as exc:  # includes a bad model configuration
             return _error(str(exc))
         except RuntimeError as exc:
