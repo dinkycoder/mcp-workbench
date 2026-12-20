@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "spec_revision": "2026-07-28",
+  "terms": [
+    {
+      "term": "Host",
+      "aliases": ["host application", "mcp host"],
+      "category": "architecture",
+      "definition": "The application the user actually runs, such as an IDE, a chat app or this workbench's web UI. The host creates and manages one or more MCP clients, decides which servers they may connect to, enforces consent and security policy, and is the part that talks to the LLM.",
+      "spec_section": "architecture",
+      "see_also": ["Client", "Server"]
+    },
+    {
+      "term": "Client",
+      "aliases": ["mcp client"],
+      "category": "architecture",
+      "definition": "The connector inside a host that talks to exactly one MCP server. It sends requests (such as tools/list and tools/call), attaches the protocol version and its capabilities to every request, and routes the server's responses and notifications back to the host.",
+      "spec_section": "architecture",
+      "see_also": ["Host", "Server", "Capabilities"]
+    },
+    {
+      "term": "Server",
+      "aliases": ["mcp server"],
+      "category": "architecture",
+      "definition": "A program that offers context and actions to a model through MCP primitives: tools, resources and prompts. It answers client requests and never sends requests of its own; if it needs more input it returns an InputRequiredResult instead.",
+      "spec_section": "architecture",
+      "see_also": ["Tool", "Resource", "Prompt", "Multi round-trip request"]
+    },
+    {
+      "term": "Tool",
+      "aliases": ["tools", "mcp tool"],
+      "category": "primitive",
+      "definition": "A function a server exposes so the model can take an action or fetch information, for example define_mcp_term. Each tool has a unique name, a description the model reads to decide when to use it, and an inputSchema describing its arguments. Tools are model-controlled: the model chooses to call them, ideally with a human able to approve.",
+      "spec_section": "server/tools",
+      "see_also": ["tools/list", "tools/call", "inputSchema"]
+    },
+    {
+      "term": "Resource",
+      "aliases": ["resources", "mcp resource"],
+      "category": "primitive",
+      "definition": "Read-only data a server makes available, identified by a URI (for example file:///notes/todo.md). Resources are application-controlled: the host decides which ones to read and give to the model, using resources/list and resources/read.",
+      "spec_section": "server/resources",
+      "see_also": ["Tool", "Prompt"]
+    },
+    {
+      "term": "Prompt",
+      "aliases": ["prompts", "prompt template"],
+      "category": "primitive",
+      "definition": "A reusable, parameterised message template a server offers, such as 'summarise this file'. Prompts are user-controlled: the user picks one (often as a slash command), the client fetches it with prompts/get, and the resulting messages go to the model.",
+      "spec_section": "server/prompts",
+      "see_also": ["Tool", "Resource"]
+    },
+    {
+      "term": "Transport",
+      "aliases": ["transports"],
+      "category": "transport",
+      "definition": "The channel that carries MCP's JSON-RPC messages between client and server. The specification defines two standard transports, stdio and Streamable HTTP; the messages themselves are identical on both, only the delivery differs.",
+      "spec_section": "basic/transports",
+      "see_also": ["stdio", "Streamable HTTP", "JSON-RPC"]
+    },
+    {
+      "term": "stdio",
+      "aliases": ["standard io", "standard input output", "stdio transport"],
+      "category": "transport",
+      "definition": "The local transport: the client launches the server as a subprocess, writes JSON-RPC messages to its stdin and reads them from its stdout, one message per line with no embedded newlines. The server may log to stderr but must never write anything other than MCP messages to stdout.",
+      "spec_section": "basic/transports/stdio",
+      "see_also": ["Transport", "Streamable HTTP"]
+    },
+    {
+      "term": "Streamable HTTP",
+      "aliases": ["http transport", "streamable http transport", "streamable-http"],
+      "category": "transport",
+      "definition": "The network transport: the server exposes one HTTP endpoint (commonly /mcp) and the client POSTs each JSON-RPC message to it. The server answers with either a single JSON body or a Server-Sent Events stream. At 2026-07-28 every POST carries the MCP-Protocol-Version, Mcp-Method and (for named calls) Mcp-Name headers, and there is no session id.",
+      "spec_section": "basic/transports/streamable-http",
+      "see_also": ["Transport", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"]
+    },
+    {
+      "term": "JSON-RPC",
+      "aliases": ["json rpc", "jsonrpc", "json-rpc 2.0"],
+      "category": "protocol",
+      "definition": "The message format MCP is built on (JSON-RPC 2.0). There are three shapes: a request has an id, a method and params and expects a reply; a response carries the same id plus either a result or an error; a notification has a method but no id and gets no reply.",
+      "spec_section": "basic",
+      "see_also": ["Notification", "resultType"]
+    },
+    {
+      "term": "tools/list",
+      "aliases": ["list tools", "tools list"],
+      "category": "method",
+      "definition": "The request a client sends to discover which tools a server offers. The result is a list of tool definitions, each with a name, description and inputSchema, which is exactly what a host hands to the model. Servers should return tools in a deterministic order, and the result carries ttlMs and cacheScope caching hints.",
+      "spec_section": "server/tools",
+      "see_also": ["Tool", "tools/call", "inputSchema"]
+    },
+    {
+      "term": "tools/call",
+      "aliases": ["call tool", "tools call"],
+      "category": "method",
+      "definition": "The request a client sends to run one tool. Its params carry the tool's name and an arguments object that should match the tool's inputSchema. The result holds content blocks for the model, optional structuredContent for code, and isError when the tool itself failed.",
+      "spec_section": "server/tools",
+      "see_also": ["Tool", "tools/list", "structuredContent", "isError"]
+    },
+    {
+      "term": "inputSchema",
+      "aliases": ["input schema", "input_schema"],
+      "category": "field",
+      "definition": "A JSON Schema object attached to every tool that describes the arguments it accepts: their names, types, which are required, and their descriptions. Models use it to produce valid arguments and UIs use it to build forms. Its top level must be of type object; any JSON Schema 2020-12 keyword is allowed.",
+      "spec_section": "server/tools",
+      "see_also": ["Tool", "tools/call", "outputSchema"]
+    },
+    {
+      "term": "outputSchema",
+      "aliases": ["output schema", "output_schema"],
+      "category": "field",
+      "definition": "An optional JSON Schema on a tool that describes the shape of its structuredContent. When a tool declares one, its results must conform to it, so client code can rely on the fields being there.",
+      "spec_section": "server/tools",
+      "see_also": ["structuredContent", "inputSchema"]
+    },
+    {
+      "term": "structuredContent",
+      "aliases": ["structured content", "structured_content", "structured output"],
+      "category": "field",
+      "definition": "The machine-readable half of a tool result: a JSON value matching the tool's outputSchema, meant for application code. It sits alongside content, the human- and model-readable blocks, which usually carry the same information as text.",
+      "spec_section": "server/tools",
+      "see_also": ["outputSchema", "tools/call"]
+    },
+    {
+      "term": "isError",
+      "aliases": ["is error", "is_error", "tool error"],
+      "category": "field",
+      "definition": "A boolean on a tool result that is true when the tool ran but failed, for example because the input was invalid. The error text is returned as ordinary content so the model can read it and try again. It is different from a JSON-RPC error, which means the request itself could not be processed.",
+      "spec_section": "server/tools",
+      "see_also": ["tools/call", "JSON-RPC"]
+    },
+    {
+      "term": "MCP-Protocol-Version",
+      "aliases": ["protocol version header", "mcp protocol version"],
+      "category": "header",
+      "definition": "An HTTP header every Streamable HTTP POST must carry, such as MCP-Protocol-Version: 2026-07-28. Its value must equal the io.modelcontextprotocol/protocolVersion key in the request's _meta; if they differ the server rejects the request with 400 Bad Request and a HeaderMismatch error.",
+      "spec_section": "basic/transports/streamable-http",
+      "see_also": ["Protocol version", "_meta", "Mcp-Method"]
+    },
+    {
+      "term": "Mcp-Method",
+      "aliases": ["mcp method", "mcp-method header"],
+      "category": "header",
+      "definition": "A required HTTP header on every Streamable HTTP request that repeats the JSON-RPC method, for example Mcp-Method: tools/call. It lets gateways, load balancers and rate limiters route or filter MCP traffic without parsing the JSON body. The server checks that it matches the body.",
+      "spec_section": "basic/transports/streamable-http",
+      "see_also": ["Mcp-Name", "MCP-Protocol-Version"]
+    },
+    {
+      "term": "Mcp-Name",
+      "aliases": ["mcp name", "mcp-name header"],
+      "category": "header",
+      "definition": "A required HTTP header on tools/call, prompts/get and resources/read requests that repeats params.name (or params.uri for resources), for example Mcp-Name: define_mcp_term. Like Mcp-Method it lets infrastructure route on headers alone; values that are not plain ASCII are Base64-encoded.",
+      "spec_section": "basic/transports/streamable-http",
+      "see_also": ["Mcp-Method", "tools/call"]
+    },
+    {
+      "term": "_meta",
+      "aliases": ["meta", "metadata"],
+      "category": "field",
+      "definition": "A reserved object inside params or result for metadata about the message rather than its content. At 2026-07-28 every request's _meta carries io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities (and usually clientInfo), and servers put io.modelcontextprotocol/serverInfo in each result's _meta. Keys in the io.modelcontextprotocol/ namespace are reserved by the spec.",
+      "spec_section": "basic",
+      "see_also": ["Stateless core", "Protocol version", "Capabilities"]
+    },
+    {
+      "term": "resultType",
+      "aliases": ["result type", "result_type"],
+      "category": "field",
+      "definition": "A required field on every result at 2026-07-28 saying what kind of result it is: \"complete\" for a normal, final answer, or \"input_required\" when the server needs more information first (a multi round-trip request). Clients treat a missing resultType from an older server as \"complete\".",
+      "spec_section": "basic",
+      "see_also": ["Multi round-trip request", "JSON-RPC"]
+    },
+    {
+      "term": "Stateless core",
+      "aliases": ["stateless", "statelessness", "stateless protocol"],
+      "category": "protocol",
+      "definition": "The 2026-07-28 design in which every request is self-contained: there is no initialize handshake and no Mcp-Session-Id, and each request carries its own protocol version and client capabilities in _meta. Any server replica can answer any request; servers that need state across calls hand out explicit handles as ordinary tool arguments.",
+      "spec_section": "basic",
+      "see_also": ["_meta", "server/discover", "Protocol version"]
+    },
+    {
+      "term": "server/discover",
+      "aliases": ["discover", "server discover", "discovery"],
+      "category": "method",
+      "definition": "The request a client can send first to learn what a server supports: its supportedVersions, capabilities, optional instructions, and its identity in _meta. Servers must implement it. It replaces the old initialize handshake as a plain, cacheable request, and on stdio it doubles as a probe to detect older servers.",
+      "spec_section": "server/discover",
+      "see_also": ["Protocol version", "Capabilities", "Stateless core"]
+    },
+    {
+      "term": "Capabilities",
+      "aliases": ["capability", "server capabilities", "client capabilities"],
+      "category": "protocol",
+      "definition": "Declarations of which optional protocol features each side supports, for example a server advertising tools or resources. Servers report theirs in the server/discover result; clients send theirs on every request in _meta under io.modelcontextprotocol/clientCapabilities.",
+      "spec_section": "basic",
+      "see_also": ["server/discover", "_meta"]
+    },
+    {
+      "term": "Protocol version",
+      "aliases": ["version negotiation", "protocol revision", "spec version"],
+      "category": "protocol",
+      "definition": "A date string naming the specification revision a message follows, such as 2026-07-28. The client picks a version the server supports (server/discover lists them) and sends it on every request; a server that does not support it replies with an UnsupportedProtocolVersion error listing the versions it does support.",
+      "spec_section": "basic/versioning",
+      "see_also": ["MCP-Protocol-Version", "server/discover"]
+    },
+    {
+      "term": "Notification",
+      "aliases": ["notifications"],
+      "category": "protocol",
+      "definition": "A one-way JSON-RPC message with a method but no id, so no reply is expected. Examples are notifications/progress during a long tool call and notifications/tools/list_changed delivered on a subscriptions/listen stream.",
+      "spec_section": "basic",
+      "see_also": ["JSON-RPC"]
+    },
+    {
+      "term": "Multi round-trip request",
+      "aliases": ["mrtr", "inputrequiredresult", "input required", "input_required"],
+      "category": "protocol",
+      "definition": "The 2026-07-28 pattern for a server that needs something from the client mid-call, such as a user's answer. Instead of sending its own request, the server returns an InputRequiredResult (resultType \"input_required\") listing what it needs; the client gathers the answers and retries the original request with them attached.",
+      "spec_section": "basic/patterns/mrtr",
+      "see_also": ["resultType", "Server"]
+    }
+  ]
+}
