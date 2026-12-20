@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Workbench</title>
+  <!-- Everything is local: no CDNs, fonts or remote assets (air-gap ready). -->
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a class="skip" href="#trace-list">Skip to trace</a>
+  <header class="topbar">
+    <h1>MCP Workbench</h1>
+    <p class="tagline">Watch the Model Context Protocol on the wire.</p>
+    <div id="status" class="status" role="status" aria-live="polite">Not connected</div>
+  </header>
+
+  <main class="layout">
+    <section class="column" aria-label="Client">
+      <!-- 1. Connection: choose a transport, then Connect. -->
+      <section class="panel" aria-labelledby="conn-h">
+        <h2 id="conn-h">1. Connect</h2>
+        <fieldset class="transport">
+          <legend>Transport</legend>
+          <label><input type="radio" name="transport" value="stdio" checked> stdio
+            <span class="hint">client launches the server as a subprocess</span></label>
+          <label><input type="radio" name="transport" value="http"> Streamable HTTP
+            <span class="hint">client POSTs JSON-RPC to a URL</span></label>
+        </fieldset>
+
+        <div id="http-options" class="http-options" hidden>
+          <label for="url">Server URL</label>
+          <input id="url" type="url" value="http://127.0.0.1:8765/mcp" spellcheck="false" autocomplete="off">
+          <div class="row">
+            <label for="local-port">Local server port</label>
+            <input id="local-port" type="number" min="1" max="65535" value="8765">
+            <button id="start-server" type="button" class="secondary">Start local HTTP server</button>
+            <button id="stop-server" type="button" class="secondary" hidden>Stop local server</button>
+          </div>
+          <p id="server-state" class="hint" aria-live="polite"></p>
+        </div>
+
+        <div class="row">
+          <button id="connect" type="button">Connect</button>
+          <button id="disconnect" type="button" class="secondary" disabled>Disconnect</button>
+        </div>
+        <p id="conn-message" class="message" aria-live="polite"></p>
+      </section>
+
+      <!-- 2. Tools: what tools/list returned, and a tools/call form. -->
+      <section class="panel" aria-labelledby="tools-h">
+        <h2 id="tools-h">2. Call a tool</h2>
+        <label for="tool-select">Tool (from <code>tools/list</code>)</label>
+        <select id="tool-select" disabled><option>Connect first</option></select>
+        <p id="tool-description" class="description"></p>
+        <details id="schema-details">
+          <summary>inputSchema</summary>
+          <pre id="tool-schema" class="json"></pre>
+        </details>
+        <label for="args">Arguments (JSON, pre-filled from <code>inputSchema</code>)</label>
+        <textarea id="args" rows="5" spellcheck="false" disabled>{}</textarea>
+        <div class="row">
+          <button id="run" type="button" disabled>Run <kbd>Ctrl</kbd>+<kbd>Enter</kbd></button>
+        </div>
+        <div id="result-box" class="result" hidden>
+          <h3>Result <span id="result-flag" class="badge"></span></h3>
+          <p id="result-text" class="result-text"></p>
+          <details>
+            <summary>Raw <code>CallToolResult</code></summary>
+            <pre id="result-json" class="json"></pre>
+          </details>
+        </div>
+      </section>
+    </section>
+
+    <!-- 3. Live trace of every JSON-RPC message. -->
+    <section class="column panel trace-panel" aria-labelledby="trace-h">
+      <div class="trace-head">
+        <h2 id="trace-h">3. Protocol trace</h2>
+        <div class="row">
+          <label class="inline"><input id="autoscroll" type="checkbox" checked> Auto-scroll</label>
+          <button id="expand-all" type="button" class="secondary">Expand all</button>
+          <button id="clear" type="button" class="secondary">Clear</button>
+          <a id="export" class="button secondary" href="/api/trace/export" download="mcp-trace.jsonl">Export trace</a>
+        </div>
+      </div>
+      <p class="legend">
+        <span class="dir out">→</span> client to server
+        <span class="dir in">←</span> server to client.
+        A <b>request</b> has an id and expects a <b>response</b> with the same id;
+        a <b>notification</b> has no id. Click an entry for raw JSON.
+      </p>
+      <ol id="trace-list" class="trace-list" tabindex="-1" aria-live="off"></ol>
+      <p id="trace-empty" class="hint">No messages yet. Connect to see <code>server/discover</code>.</p>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

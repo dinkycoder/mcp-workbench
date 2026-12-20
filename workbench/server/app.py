@@ -94,6 +94,8 @@ def build_server() -> MCPServer:
                 ),
                 min_length=1,
                 max_length=100,
+                # JSON Schema "examples": shown to models and used by the UI to pre-fill.
+                examples=["tools/call", "Streamable HTTP", "_meta"],
             ),
         ],
     ) -> TermDefinition:
