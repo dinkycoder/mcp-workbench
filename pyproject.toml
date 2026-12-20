@@ -17,6 +17,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Model-driven scenario runs (slice 3). Install the one your enterprise endpoint
+# speaks; neither is needed for anything else. See README "Model-driven runs".
+anthropic = ["anthropic==2.23.0"]
+openai = ["openai==3.74.1"]
+llm = ["anthropic==2.23.0", "openai==3.74.1"]
 # Test and documentation tooling. Never needed to run the workbench itself.
 dev = [
     "pytest==9.2.0",

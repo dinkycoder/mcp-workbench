@@ -397,11 +397,16 @@ function renderHops(hops) {
 }
 
 function renderEvents(events) {
+  // A poll that was already in flight can return events we have shown; skip them.
+  const fresh = events.filter((e) => e.seq > scn.lastEvent);
   const list = $("scn-events");
-  for (const event of events) {
+  for (const event of fresh) {
     list.append(el("li", /^\d+\. /.test(event.text) ? "step" : "", event.text.trim()));
   }
-  if (events.length) list.scrollTop = list.scrollHeight;
+  if (fresh.length) {
+    scn.lastEvent = fresh[fresh.length - 1].seq;
+    list.scrollTop = list.scrollHeight;
+  }
 }
 
 function listBlock(title, items) {
@@ -447,7 +452,6 @@ function renderScenario(data) {
   $("scn-stop").disabled = !data.agents_running && !ACTIVE.has(data.status);
   if (data.error) setScnMessage(data.error, true);
   renderEvents(data.events || []);
-  if (data.events && data.events.length) scn.lastEvent = data.last_event;
   renderHops(data.hops || []);
 
   const waiting = data.status === "awaiting_decision" && data.pending;
@@ -464,11 +468,27 @@ function renderScenario(data) {
     scn.pendingId = null;
     document.title = "MCP Workbench";
   }
+  renderModel(data.model);
   const run = [];
   if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
   if (data.run_dir) run.push(`traces in ${data.run_dir}`);
   if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
   $("scn-run").textContent = run.join("; ");
+}
+
+function renderModel(model) {
+  const el = $("scn-model");
+  if (!model) { el.textContent = ""; return; }
+  if (!model.ok) {
+    el.textContent = `Model settings (WORKBENCH_LLM_* where the UI runs): ${model.error}`;
+    return;
+  }
+  const parts = [`provider ${model.provider}`, `model ${model.model}`];
+  if (model.base_url) parts.push(`endpoint ${model.base_url}`);
+  if (model.api_key_env) parts.push(`key from ${model.api_key_env}`);
+  if (model.fallbacks) parts.push("refusal fallbacks on");
+  el.textContent = `Model settings (WORKBENCH_LLM_* where the UI runs): ${parts.join(", ")}. ` +
+    (model.provider === "scripted" ? "The scripted provider replays the storyline through the model loop, offline." : "");
 }
 
 async function pollScenario() {
@@ -488,7 +508,8 @@ $("scn-start").addEventListener("click", async () => {
   scn.hopCount = 0;
   $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
   try {
-    renderScenario(await api("/api/scenario/start", {}));
+    const driver = document.querySelector('input[name="scn-driver"]:checked').value;
+    renderScenario(await api("/api/scenario/start", { driver }));
     setScnMessage("");
   } catch (e) {
     setScnMessage(e.message, true);

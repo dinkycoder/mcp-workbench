@@ -66,3 +66,19 @@ def http_server_url() -> Iterator[str]:
         yield f"http://127.0.0.1:{port}/mcp"
     finally:
         stop_process(proc)
+
+
+@pytest.fixture
+def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
+    """The five synthetic directorate agents on free ports, with a run directory."""
+    from workbench.scenario import ROLES
+    from workbench.scenario.processes import agent_url, start_agents, stop_agents
+
+    ports = {role: find_free_port() for role in ROLES}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    try:
+        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
+    finally:
+        stop_agents(procs)

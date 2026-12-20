@@ -1,0 +1,11 @@
+# MCP Workbench - exact pins for model-driven scenario runs (slice 3). Optional.
+# Not needed for the workbench, the scripted scenario, or the scripted model provider.
+# Generated from a clean venv: requirements.lock, then anthropic==2.23.0 and openai==3.74.1.
+# Both SDKs reuse httpx2, anyio and pydantic from the mcp install; these are the only additions.
+# Install:  python -m pip install -r requirements-llm.lock
+-r requirements.lock
+anthropic==2.23.0
+docstring_parser==0.18.0
+jiter==0.21.0
+openai==3.74.1
+sniffio==1.3.1

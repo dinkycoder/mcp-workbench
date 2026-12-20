@@ -4,6 +4,10 @@ Commands::
 
     python -m workbench.scenario run                # start J2-J6, run the storyline, stop them
     python -m workbench.scenario run --decision reject --approver "Watch officer"
+    python -m workbench.scenario run --driver model                     # scripted plan, model loop
+    python -m workbench.scenario run --driver model --provider anthropic
+    python -m workbench.scenario run --driver model --provider openai \
+        --base-url https://llm.example.internal/v1 --model your-model --api-key-env LLM_KEY
     python -m workbench.scenario up                 # start J2-J6 and keep them running (Ctrl+C)
     python -m workbench.scenario serve --role J2    # one agent (used by run/up)
     python -m workbench.scenario world              # print the synthetic world as JSON
@@ -26,7 +30,9 @@ import anyio
 from workbench import DEFAULT_HOST, DEFAULT_MCP_PATH
 from workbench.netutil import warn_if_exposed
 from workbench.scenario import DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops, render_hops
+from workbench.scenario.llm import DEFAULT_ANTHROPIC_MODEL, PROVIDERS, LLMConfig, LLMConfigError
 from workbench.scenario.processes import AgentStartError, agent_url, parse_ports, start_agents, stop_agents
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
 from workbench.scenario.world import build_world
@@ -78,6 +84,18 @@ def make_decider(args: argparse.Namespace):
 
 def cmd_run(args: argparse.Namespace) -> None:
     ports = parse_ports(args.ports)
+    config = None
+    if args.driver == "model":
+        try:
+            config = LLMConfig.from_env(provider=args.provider, model=args.model, base_url=args.base_url,
+                                        api_key_env=args.api_key_env, effort=args.effort,
+                                        fallbacks=False if args.no_fallbacks else None, max_turns=args.max_turns)
+            config.check_sdk()
+        except LLMConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Model: {json.dumps(config.describe())}")
+        if config.use_fallbacks:
+            print("Server-side refusal fallbacks are on (--no-fallbacks turns them off).")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = (Path(args.trace_root) if args.trace_root else Path.cwd() / "traces" / "scenario") / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -86,7 +104,10 @@ def cmd_run(args: argparse.Namespace) -> None:
     procs = start_agents(args.host, ports, args.seed, run_dir)
     try:
         host = Host(urls, run_dir / "HOST", print, make_decider(args))
-        summary = anyio.run(run_vignette, host)
+        if config is None:
+            summary = anyio.run(run_vignette, host)
+        else:
+            summary = anyio.run(run_model_vignette, host, config, run_dir / "MODEL" / "transcript.jsonl")
     finally:
         stop_agents(procs)
     hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
@@ -114,6 +135,16 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--decision", choices=["approve", "reject"], help="Human decision, for unattended runs.")
     run.add_argument("--approver", default="exercise operator", help="Who made the --decision.")
     run.add_argument("--trace-root", help="Where run directories go (default traces/scenario).")
+    model = run.add_argument_group("model-driven runs (slice 3); defaults come from WORKBENCH_LLM_* variables")
+    model.add_argument("--driver", choices=["scripted", "model"], default="scripted",
+                       help="scripted: the fixed storyline. model: a model chooses the tool calls.")
+    model.add_argument("--provider", choices=list(PROVIDERS), help="scripted (offline, default), anthropic or openai.")
+    model.add_argument("--model", help=f"Model name (anthropic default {DEFAULT_ANTHROPIC_MODEL}; required for openai).")
+    model.add_argument("--base-url", help="Your enterprise endpoint or gateway (the only extra host contacted).")
+    model.add_argument("--api-key-env", help="NAME of the environment variable that holds the key (never the key).")
+    model.add_argument("--effort", help="Anthropic effort: low, medium (default), high, xhigh, max, or none to omit.")
+    model.add_argument("--no-fallbacks", action="store_true", help="Turn off Anthropic server-side refusal fallbacks.")
+    model.add_argument("--max-turns", type=int, help="Most model turns before the host stops the loop (default 16).")
     run.set_defaults(func=cmd_run)
 
     up = sub.add_parser("up", help="Start all agents and keep them running.")

@@ -77,6 +77,13 @@ class Host:
         assert product["marking"] == MARKING, "every product must carry the synthetic marking"
         return dict(product["data"])
 
+    async def list_tools(self, role: str) -> list[Any]:
+        """``tools/list`` on one directorate (also caches its annotations for the gate)."""
+        async with connect("http", self.recorder, url=self.urls[role]) as client:
+            listed = await client.list_tools()
+        self._annotations[role] = {t.name: t.annotations for t in listed.tools}
+        return list(listed.tools)
+
     def mode_of(self, role: str, tool: str) -> str:
         """The approval mode the host applies to ``role``'s ``tool``."""
         return mode_for(tool, self._annotations.get(role, {}).get(tool))[0]
@@ -146,6 +153,13 @@ async def run_vignette(host: Host) -> dict[str, Any]:
     say(f"   {nom['id']} status {nom['status']}")
 
     say("7. Human IN the loop")
+    await human_decision(host, nom, summary)
+    return summary
+
+
+async def human_decision(host: Host, nom: dict[str, Any], summary: dict[str, Any]) -> None:
+    """Step 7, shared by the scripted and model-driven runs: only a person decides."""
+    say = host.say
     choice = host.decider(nom)
     if inspect.isawaitable(choice):
         choice = await choice
@@ -153,7 +167,7 @@ async def run_vignette(host: Host) -> dict[str, Any]:
         say("   No human decision available. Nomination stays PENDING; nothing happens (fail safe).")
         summary["decision"] = None
         host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", "outcome": "no decision; not called"})
-        return summary
+        return
     decision, approver = choice
     record = {"approver": approver, "decision": decision, "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
     host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", **record})
@@ -162,7 +176,6 @@ async def run_vignette(host: Host) -> dict[str, Any]:
                              extra_meta={APPROVAL_KEY: record})
     summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
     say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
-    return summary
 
 
 def describe_nomination(nom: dict[str, Any]) -> str:

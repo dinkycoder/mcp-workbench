@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,7 +17,6 @@ from tests.conftest import start_process, stop_process
 from workbench.client import connect
 from workbench.netutil import find_free_port
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
-from workbench.scenario.processes import agent_url, start_agents, stop_agents
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -125,18 +125,6 @@ def test_policy_is_owned_by_the_host() -> None:
 
 
 # --- agents end to end over Streamable HTTP ----------------------------------------
-@pytest.fixture
-def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
-    ports = {role: find_free_port() for role in ROLES}
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    procs = start_agents("127.0.0.1", ports, 7, run_dir)
-    try:
-        yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
-    finally:
-        stop_agents(procs)
-
-
 @pytest.mark.anyio
 async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
     urls, run_dir = agents
@@ -245,3 +233,33 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
         stopped = http.post("/api/scenario/stop", json={}).json()
         assert stopped["agents_running"] is False
+
+
+def test_ui_scenario_model_driver(ui_url: str) -> None:
+    """Slice 3 from the UI: the model driver (scripted provider) stops at the same human gate."""
+    ports = {role: find_free_port() for role in ROLES}
+    with httpx2.Client(base_url=ui_url, timeout=60) as http:
+        assert http.post("/api/scenario/start", json={"driver": "oracle"}).status_code == 400
+        snap = http.get("/api/scenario").json()
+        assert snap["model"]["ok"] is True and "api_key" not in json.dumps(snap["model"]).replace("api_key_env", "")
+
+        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model"})
+        assert started.status_code == 200, started.text
+        deadline = time.monotonic() + 60
+        while (snap := http.get("/api/scenario").json())["status"] != "awaiting_decision":
+            assert snap["status"] != "failed", snap["error"]
+            assert time.monotonic() < deadline, "never reached the human decision"
+            time.sleep(0.2)
+        assert snap["driver"] == "model"
+        texts = [e["text"] for e in snap["events"]]
+        assert any("withheld for a human: J3__decide_engagement" in t for t in texts)
+        assert "decide_engagement" not in [h["tool"] for h in snap["hops"]]
+
+        http.post("/api/scenario/decide", json={"decision": "skip", "approver": ""})
+        deadline = time.monotonic() + 30
+        while (snap := http.get("/api/scenario").json())["status"] != "finished":
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        assert snap["summary"]["decision"] is None
+        assert Path(snap["run_dir"], "MODEL", "transcript.jsonl").is_file()
+        http.post("/api/scenario/stop", json={})

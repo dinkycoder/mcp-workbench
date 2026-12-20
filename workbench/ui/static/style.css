@@ -143,3 +143,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .events li { margin: .15rem 0; white-space: pre-wrap; }
 .events li { padding-left: 1.2rem; }
 .events li.step { font-weight: 700; margin-top: .5rem; padding-left: 0; }
+
+/* Scenario: driver choice */
+fieldset.driver { border: 1px solid var(--border); border-radius: 6px; padding: .4rem .8rem; margin: .6rem 0; }
+fieldset.driver label { display: inline-flex; gap: .35rem; align-items: center; margin-right: 1.2rem; font-weight: normal; }
+fieldset.driver .hint { margin: .3rem 0 0; }

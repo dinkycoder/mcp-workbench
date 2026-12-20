@@ -19,7 +19,7 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
     GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
-    POST /api/scenario/start    {"ports": {"J2": 8802, ...}}  (optional) start the agents and the storyline
+    POST /api/scenario/start    {"ports": {...}, "driver": "scripted"|"model"}  (both optional) start the run
     POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
     POST /api/scenario/stop     stop the run and the agents
 
@@ -336,11 +336,16 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             ports = {role: int(port) for role, port in raw.items()}
             if not all(1 <= p <= 65535 for p in ports.values()):
                 raise ValueError("ports must be between 1 and 65535")
+            driver = body.get("driver") or "scripted"
+            if driver not in ("scripted", "model"):
+                raise ValueError("driver must be scripted or model")
         except (ValueError, TypeError) as exc:
             return _error(str(exc))
         assert state.task_group is not None
         try:
-            await runner.start(state.task_group, ports)
+            await runner.start(state.task_group, ports, driver=driver)
+        except ValueError as exc:  # includes a bad model configuration
+            return _error(str(exc))
         except RuntimeError as exc:
             return _error(str(exc), 409)
         return JSONResponse(runner.snapshot())

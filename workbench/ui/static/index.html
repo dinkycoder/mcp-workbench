@@ -107,10 +107,16 @@
       <h2 id="scn-h">Directorate agents talking over MCP</h2>
       <p class="hint">
         J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans and J6 C4 and cyber each run
-        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents are scripted
-        (no LLM), and the theater, units and mission names are fictional. This page is the operator console (HOST):
+        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents' own reasoning is
+        plain Python, and the theater, units and mission names are fictional. This page is the operator console (HOST):
         it applies the approval policy and stops for you at the irreversible step.
       </p>
+      <fieldset class="driver">
+        <legend>Who chooses the calls</legend>
+        <label><input type="radio" name="scn-driver" value="scripted" checked> Scripted storyline</label>
+        <label><input type="radio" name="scn-driver" value="model"> A model, through the same approval gate</label>
+        <p id="scn-model" class="hint"></p>
+      </fieldset>
       <div class="row">
         <button id="scn-start" type="button">Start scenario</button>
         <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>

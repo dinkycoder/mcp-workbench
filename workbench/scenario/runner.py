@@ -6,7 +6,9 @@ runner:
 
 * starts the five directorate agents (in a worker thread, since that waits
   on ports),
-* runs the scripted storyline as a background task,
+* runs the storyline as a background task: scripted, or model-driven
+  (slice 3; the model settings come from ``WORKBENCH_LLM_*`` variables in
+  the UI's environment, never from the browser),
 * pauses at the human-in-the-loop step until the browser sends a decision
   (or the operator chooses to leave the nomination pending),
 * exposes a snapshot (status, narrative, live hops, the pending nomination)
@@ -30,7 +32,9 @@ import anyio.abc
 from workbench import DEFAULT_HOST
 from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
 from workbench.scenario.processes import AgentStartError, agent_url, start_agents, stop_agents
+from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
+from workbench.scenario.llm import LLMConfig, LLMConfigError
 from workbench.scenario.policy import mode_for
 from workbench.scenario.vignette import Choice, Host, run_vignette
 
@@ -59,6 +63,8 @@ class ScenarioRunner:
         self.run_dir: Path | None = None
         self.urls: dict[str, str] = {}
         self.host: Host | None = None
+        self.driver = "scripted"
+        self.config: LLMConfig | None = None
         self._decided = anyio.Event()
         self._choice: Choice = None
 
@@ -79,6 +85,8 @@ class ScenarioRunner:
             "decision": self.decision,
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
+            "driver": self.driver,
+            "model": model_settings(),
         }
 
     def hops(self) -> list[dict[str, Any]]:
@@ -91,12 +99,19 @@ class ScenarioRunner:
         return hops
 
     async def start(self, task_group: anyio.abc.TaskGroup, ports: dict[str, int] | None = None,
-                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST) -> None:
+                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted") -> None:
         if self.status in ("starting", "running", "awaiting_decision"):
             raise RuntimeError("A scenario run is already in progress. Stop it first.")
+        if driver not in ("scripted", "model"):
+            raise ValueError("driver must be scripted or model")
+        # Check the model settings before starting anything (raises LLMConfigError).
+        config = LLMConfig.from_env() if driver == "model" else None
+        if config is not None:
+            config.check_sdk()
         await self.stop(final_status="idle")
         ports = {**DEFAULT_PORTS, **(ports or {})}
         self._reset()
+        self.driver, self.config = driver, config
         self.status = "starting"
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = self.trace_root / stamp
@@ -159,7 +174,12 @@ class ScenarioRunner:
         with anyio.CancelScope() as scope:
             self._scope = scope
             try:
-                self.summary = await run_vignette(self.host)
+                if self.config is None:
+                    self.summary = await run_vignette(self.host)
+                else:
+                    assert self.run_dir is not None
+                    self.summary = await run_model_vignette(self.host, self.config,
+                                                            self.run_dir / "MODEL" / "transcript.jsonl")
                 self.summary["approvals"] = self.host.approvals
                 self.status = "finished"
                 self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
@@ -169,6 +189,14 @@ class ScenarioRunner:
         if scope.cancelled_caught and self.status not in ("finished", "failed"):
             self.status = "stopped"
             self.say("Run stopped.")
+
+
+def model_settings() -> dict[str, Any]:
+    """The model the UI would use, from its environment. Names only, never a key."""
+    try:
+        return {"ok": True, **LLMConfig.from_env().describe()}
+    except (LLMConfigError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def mode_label(mode: str) -> str:
