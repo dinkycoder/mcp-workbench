@@ -483,6 +483,10 @@ stderr or OpenTelemetry instead of MCP logging.
 `docs/handoff/MCP_Workbench_Handoff.md` (with `.docx` and `.pdf` renderings from `scripts/build_handoff.py`) lets a smaller
 model in an air-gapped VS Code rebuild this project stage by stage, with the full source as an appendix.
 
+`docs/handoff/MCP_Workbench_Spec.md` is the compact alternative: a three-page build specification
+(purpose, source article, constraints, components, guardrails) that leaves the implementation to the model.
+Use it as the first prompt and keep the detailed hand-off as reference.
+
 ```powershell
 python scripts/build_handoff.py
 ```
