@@ -21,8 +21,7 @@ traces/
 *.key
 
 # Editors / OS
-.vscode/*
-!.vscode/mcp.json.example
+.vscode/
 .idea/
 .DS_Store
 Thumbs.db
