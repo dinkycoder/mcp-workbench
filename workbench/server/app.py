@@ -1,4 +1,4 @@
-"""The MCP server: one tool, ``define_mcp_term``.
+"""The MCP server: two tools, ``define_mcp_term`` and ``server_status``.
 
 MCP concepts demonstrated here
 ------------------------------
@@ -14,6 +14,9 @@ MCP concepts demonstrated here
 * Raising ``ToolError`` produces a tool result with ``isError: true`` whose
   text the model can read and act on (for example, retry with a suggestion).
   That is different from a JSON-RPC error, which means the *request* failed.
+* ``server_status`` is identical code on every transport, yet its answers differ:
+  over stdio each connection gets a fresh process, over HTTP every client shares
+  one. See ``workbench/server/status.py``.
 """
 
 from __future__ import annotations
@@ -28,13 +31,16 @@ from mcp.types import ToolAnnotations
 
 from workbench import PROTOCOL_VERSION, __version__
 from workbench.server.glossary import UnknownTermError, default_glossary
+from workbench.server.status import ProcessStatus
 
 SERVER_NAME = "mcp-workbench-glossary"
 
 INSTRUCTIONS = (
     "This server explains Model Context Protocol (MCP) vocabulary. "
     "Call define_mcp_term whenever a user asks what an MCP term, method, "
-    "header or field means, instead of answering from memory."
+    "header or field means, instead of answering from memory. "
+    "Call server_status to see which transport this server runs on and how long "
+    "its process has lived."
 )
 
 
@@ -51,6 +57,29 @@ TOOL_DESCRIPTION = (
 )
 
 
+STATUS_DESCRIPTION = (
+    "Report facts about this MCP server's own process: the transport it is served "
+    "over (stdio or http), its process ID, when it started, its uptime and how many "
+    "tool calls it has served, plus a sentence explaining that transport's "
+    "lifecycle. Use this when the user asks how stdio and Streamable HTTP differ, "
+    "whether the server was restarted, or whether several clients share one server. "
+    "Takes no arguments. Calling it counts as a tool call."
+)
+
+
+class ServerStatus(BaseModel):
+    """Structured result of ``server_status`` (becomes the tool's outputSchema)."""
+
+    transport: str = Field(description="Transport this process serves: stdio, http or in-memory.")
+    process_id: int = Field(description="Operating-system process ID of the server.")
+    started_at: str = Field(description="When this server process started (ISO 8601, UTC).")
+    uptime_seconds: float = Field(description="Seconds since this server process started.")
+    tool_calls_served: int = Field(
+        description="Tool calls this process has served so far, including this one, from every client."
+    )
+    lifecycle: str = Field(description="What the transport means for who owns this process and how long it lives.")
+
+
 class TermDefinition(BaseModel):
     """Structured result of ``define_mcp_term`` (becomes the tool's outputSchema)."""
 
@@ -63,8 +92,13 @@ class TermDefinition(BaseModel):
     see_also: list[str] = Field(description="Related terms that can also be looked up.")
 
 
-def build_server() -> MCPServer:
-    """Create the MCP server object. Transport-neutral: no host, no port here."""
+def build_server(transport: str = "in-memory") -> MCPServer:
+    """Create the MCP server object.
+
+    The tools are transport-neutral: no host or port here. ``transport`` is only
+    a label that ``server_status`` reports; ``python -m workbench.server`` passes
+    the value of its ``--transport`` flag.
+    """
     mcp = MCPServer(
         SERVER_NAME,
         title="MCP Workbench glossary",
@@ -76,6 +110,9 @@ def build_server() -> MCPServer:
     )
 
     glossary = default_glossary()
+    # One per process: over HTTP every client shares it, over stdio each
+    # connection launches a new process and therefore gets a new one.
+    status = ProcessStatus(transport)
 
     @mcp.tool(
         title="Define an MCP term",
@@ -100,6 +137,7 @@ def build_server() -> MCPServer:
         ],
     ) -> TermDefinition:
         """Look up ``term`` in the glossary (the model reads TOOL_DESCRIPTION, not this)."""
+        status.count_call()
         try:
             entry = glossary.lookup(term)
         except UnknownTermError as exc:
@@ -111,6 +149,24 @@ def build_server() -> MCPServer:
             definition=entry.definition,
             spec_reference=f"MCP specification {PROTOCOL_VERSION}, {entry.spec_section}",
             see_also=list(entry.see_also),
+        )
+
+    @mcp.tool(
+        title="Show server process status",
+        description=STATUS_DESCRIPTION,
+        # Not idempotent: every call raises tool_calls_served. Reads nothing outside the process.
+        annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=False, open_world_hint=False),
+    )
+    def server_status() -> ServerStatus:
+        """Report this process's transport, identity and call count."""
+        calls = status.count_call()
+        return ServerStatus(
+            transport=status.transport,
+            process_id=status.process_id,
+            started_at=status.started_at.isoformat(timespec="seconds"),
+            uptime_seconds=status.uptime_seconds,
+            tool_calls_served=calls,
+            lifecycle=status.lifecycle,
         )
 
     return mcp

@@ -1,4 +1,5 @@
-"""MCP server side of the workbench: a glossary of MCP terms exposed as one tool."""
+"""MCP server side of the workbench: a glossary tool (define_mcp_term) and a
+transport-lifecycle tool (server_status)."""
 
 from workbench.server.app import build_server
 

@@ -2,7 +2,7 @@
 
 The package is split the same way MCP itself is split:
 
-* ``workbench.server`` - an MCP **server** exposing one tool.
+* ``workbench.server`` - an MCP **server** exposing two tools.
 * ``workbench.client`` - an MCP **client** that connects over stdio or HTTP.
 * ``workbench.trace``  - a wiretap that records every JSON-RPC message.
 * ``workbench.ui``     - a small web **host** that drives the client.

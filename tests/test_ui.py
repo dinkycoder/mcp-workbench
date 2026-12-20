@@ -31,7 +31,7 @@ def test_ui_page_and_api(ui_url: str) -> None:
         connected = http.post("/api/connect", json={"transport": "stdio"}).json()
         assert connected["connected"] is True
         assert connected["protocol_version"] == "2026-07-28"
-        assert [t["name"] for t in connected["tools"]] == ["define_mcp_term"]
+        assert [t["name"] for t in connected["tools"]] == ["define_mcp_term", "server_status"]
 
         called = http.post("/api/call", json={"name": "define_mcp_term", "arguments": {"term": "host"}}).json()
         assert called["result"]["structuredContent"]["term"] == "Host"

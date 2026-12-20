@@ -40,7 +40,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    server = build_server()
+    # The transport label is what server_status reports back to clients.
+    server = build_server(transport=args.transport)
 
     if args.transport == "stdio":
         # Blocks until the client closes our stdin.
