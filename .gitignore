@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python caches and build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Recorded protocol traces (may contain whatever you typed into tools)
+traces/
+
+# Local secrets, never commit
+.env
+*.pem
+*.key
+
+# Editors / OS
+.vscode/*
+!.vscode/mcp.json.example
+.idea/
+.DS_Store
+Thumbs.db

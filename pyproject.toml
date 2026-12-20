@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-workbench"
+version = "0.1.0"
+description = "A minimalist, air-gap friendly workbench for learning MCP by watching the protocol traffic."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+# The ONLY runtime dependency is the official MCP Python SDK (v2 line).
+# It already brings Starlette, Uvicorn, httpx2, anyio and pydantic, which the
+# UI and trace modules reuse instead of adding new packages.
+dependencies = [
+    "mcp==2.4.0",
+]
+
+[project.optional-dependencies]
+# Test and documentation tooling. Never needed to run the workbench itself.
+dev = [
+    "pytest==9.2.0",
+    "python-docx==1.2.0",
+    "fpdf2==2.9.0",
+]
+
+[project.scripts]
+mcp-workbench = "workbench.ui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["workbench*"]
+
+[tool.setuptools.package-data]
+"workbench.server" = ["*.json"]
+"workbench.ui" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
