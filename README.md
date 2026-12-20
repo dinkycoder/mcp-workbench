@@ -113,7 +113,7 @@ Binding to any other address prints a warning; for intranet use see the week-5 r
 
 ## Reading the trace
 
-Connecting in the UI and running one tool call produces six messages over either transport (the CLI `call` command skips `tools/list`):
+Connecting in the UI and running one tool call produces six messages over either transport. (With the CLI `call` command, `tools/list` comes *after* `tools/call`: the SDK fetches the tool's `outputSchema` so it can validate `structuredContent`.)
 
 | # | Dir | Kind | Method | What it teaches |
 |---|---|---|---|---|
