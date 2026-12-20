@@ -35,7 +35,7 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **77 passed** (or 74 passed and 3 skipped if the optional model SDKs in
+`python -m pytest` reports **82 passed** (or 79 passed and 3 skipped if the optional model SDKs in
 `requirements-llm.lock` are not installed).
 
 ---
@@ -187,6 +187,10 @@ mcp-workbench/
       processes.py               start/stop the agent processes
       llm.py                     model adapters: scripted, Anthropic, OpenAI-compatible
       driver.py                  model-driven run through the same host gate
+      identity.py                per-participant keys, request signing, agent-side check
+      acl.py                     default-deny access policy (caller, target, tool)
+      gateway.py                 policy gateway on port 8800
+      probes.py                  four calls the gateway or agents must refuse
       runner.py                  background run + decision wait for the UI
       __main__.py                python -m workbench.scenario run|up|serve|world
     ui/
@@ -211,6 +215,7 @@ mcp-workbench/
     test_scenario.py
     fake_llm.py                  local stand-in for a model endpoint (tests only)
     test_llm.py
+    test_gateway.py
     test_ui.py
   traces/                        created at run time, gitignored
 ```
@@ -475,8 +480,9 @@ or chosen by a model through the same approval gate, and a human in the loop for
 step. Everything synthetic and marked.
 Create exactly as in the appendix:
   workbench/scenario/__init__.py, world.py, fusion.py, agents.py, policy.py, vignette.py, hops.py,
-  processes.py, llm.py, driver.py, runner.py, __main__.py, requirements-llm.lock,
-  and tests/test_scenario.py, tests/fake_llm.py, tests/test_llm.py
+  processes.py, llm.py, driver.py, identity.py, acl.py, gateway.py, probes.py, runner.py, __main__.py,
+  requirements-llm.lock, and tests/test_scenario.py, tests/fake_llm.py, tests/test_llm.py,
+  tests/test_gateway.py
   (workbench/ui/app.py and static/ already contain the Scenario tab from Stage 6: the UI imports the
   scenario package lazily, so until this stage its /api/scenario routes answer 501.)
 Requirements:
@@ -502,6 +508,15 @@ Requirements:
 - driver.py: MCP tools/list -> model tools named ROLE__tool; tools the host reserves for a human
   (decide_engagement) are never offered and are refused if named; every call goes through Host.call;
   the model side is written to MODEL/transcript.jsonl; any nomination goes to the same human decision.
+- Zero trust (slice 4a, on by default; --no-gateway turns it off): identity.py generates a key per
+  participant (HOST, J2-J6, GATEWAY) in memory; each agent gets only its own key and the gateway's via its
+  environment. Every request is HMAC-SHA256 signed over caller, timestamp, HTTP method, path, Mcp-Method,
+  Mcp-Name and the body's SHA-256 (an httpx2 request hook passed through connect(..., signer=)).
+  gateway.py (Starlette, port 8800, /<ROLE>/mcp) verifies the signature, checks Mcp-Method/Mcp-Name
+  against the body and _meta callerAgent against the signer, applies acl.py (default deny), then forwards
+  unchanged with a countersignature and streams the reply back. Agents (RequireGateway middleware around
+  MCPServer.streamable_http_app) refuse anything not countersigned. Refusals are HTTP 403 + JSON reason,
+  logged to GATEWAY/decisions.jsonl and merged into the hops. Keys never written; signatures redacted.
 - runner.ScenarioRunner runs the storyline (driver "scripted" or "model") in the UI's task group, pauses at the human-in-the-loop step
   until POST /api/scenario/decide, keeps the agents up afterwards, and stops them on Stop or UI exit.
 - NEVER real places, units, adversaries, systems or frequencies.
@@ -524,7 +539,17 @@ It prints `16 tools offered; withheld for a human: J3__decide_engagement`, the s
 installed, add for example `--provider openai --base-url https://<your-endpoint>/v1 --model <name>
 --api-key-env <VARIABLE_NAME>`.
 
-Then run `python -m pytest`: it ends with `77 passed in N.NNs` (74 passed, 3 skipped without the optional
+Then the gateway probes:
+
+```powershell
+python -m workbench.scenario run --probe --decision approve --approver "exercise operator"
+```
+
+It ends with four `REFUSED` probe lines (policy, unsigned, header mismatch, gateway bypass) and a hop table
+of 22 calls plus 2 marked `[refused by the gateway: ...]`. With `--no-gateway` the original 22 hops run on
+the agents' own ports.
+
+Then run `python -m pytest`: it ends with `82 passed in N.NNs` (79 passed, 3 skipped without the optional
 model SDKs).
 
 Expected scenario output (abridged): H-1 goes from `likely (p=0.74), moderate confidence` to `very likely (p=0.88), high
@@ -532,54 +557,16 @@ confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 AP
 then a table of 22 agent-to-agent hops. Without `--decision` and with no keyboard input, the nomination
 stays PENDING and only 21 hops occur.
 
-### Next: slice 4 (not built yet; continue from here)
+### Next: slice 4b (not built yet; continue from here)
 
-Stages 1-8 rebuild what exists. Slice 4 is the next piece of work, written as two prompts to paste
-after Stage 8 passes. Build 4a first. Each one must keep all 77 existing tests passing and add its own.
-
-```text
-SLICE 4a - Per-agent identity and a policy gateway (zero trust between agents).
-Goal: every agent-to-agent call is made by a named agent and allowed or refused by one central
-policy point, which reads the MCP routing headers. Today any process that can reach a port can call
-any tool.
-Constraints (unchanged): mcp==2.4.0 only, no new runtime dependency (stdlib hmac/hashlib/secrets plus
-packages already in requirements.lock), the SDK builds every MCP message, bind 127.0.0.1, everything
-synthetic and marked. Check the SDK v2 API for setting HTTP headers on a client before writing code;
-never guess it.
-Build:
-1. Identity. At run start the host generates one random key per participant (HOST, J2-J6) with
-   secrets.token_bytes(32), holds them in memory and passes each agent only its own key through the
-   child process environment. Keys are never written to disk, logs, traces or summaries. Every
-   outgoing call carries X-Workbench-Agent: <role> and X-Workbench-Signature: HMAC-SHA256 over
-   role, Mcp-Method, Mcp-Name, correlation id and a timestamp (reject if older than 60 s).
-2. Gateway. New module workbench/scenario/gateway.py: a Starlette app on 127.0.0.1:8800 that proxies
-   /J2/mcp ... /J6/mcp to the agents (stream responses through unchanged; it must not build or rewrite
-   JSON-RPC). For each request it: verifies the signature; reads Mcp-Method and Mcp-Name; checks they
-   match the method and tool name in the request body (reject a mismatch: header spoofing); then checks
-   a policy table (caller, target, tool) -> allow. Refusals are plain HTTP 403 with a short JSON reason,
-   and are recorded. Agents accept calls only from the gateway (they keep binding to loopback; peers
-   are given gateway URLs instead of direct ports).
-3. Policy table, workbench/scenario/acl.py, owned by the host operator, default deny:
-     HOST -> J2: all tools;  HOST -> J3: all except decide_engagement unless a human approval is attached
-     J2 -> J6: list_links, get_link_status, list_cyber_events
-     J3 -> J2: all_source_assessment;  J3 -> J4: check_route_sustainment;  J3 -> J5: assess_plan_impact
-     J4 -> J2: all_source_assessment;  J5 -> J2: all_source_assessment
-     everything else: deny (e.g. J4 -> J2 retask_asset, J6 -> anything)
-4. Show it. hops gain status 403 and a reason; the Scenario tab draws denied hops in the error colour.
-   Add a CLI flag run --probe that, after the storyline, makes J4 try J2.retask_asset and shows the
-   refusal. The trace recorder must redact X-Workbench-Signature (it already redacts Authorization).
-Tests (add tests/test_gateway.py): the storyline still gives 22 allowed hops through the gateway; an
-unsigned call, a bad signature, an expired timestamp and an Mcp-Name that disagrees with the body are
-each refused with 403; J4 -> J2 retask_asset is refused by the policy; no key appears in any file
-under the run directory.
-Docs: README section "Identity and the gateway (slice 4a)"; update this hand-off's Stage 8 and
-Section 5 contracts (new port 8800, new headers).
-```
+Stages 1-8 rebuild what exists, including slice 4a (identity and the gateway). Slice 4b is the next piece
+of work: paste this prompt after Stage 8 passes. It must keep all existing tests passing and add its own.
 
 ```text
 SLICE 4b - Signed human approvals and a tamper-evident trace.
 Goal: an approval cannot be forged or altered after the fact, and any edit to a trace is detectable.
-Constraints: as 4a. Use the cryptography package already pinned in requirements.lock for Ed25519;
+Constraints: mcp==2.4.0 only, no new runtime dependency, the SDK builds every MCP message, bind
+127.0.0.1, everything synthetic and marked, no keys written anywhere. Use the cryptography package already pinned in requirements.lock for Ed25519;
 add nothing new.
 Build:
 1. Signed approvals. At run start the host (operator console) generates an Ed25519 key pair in memory
@@ -613,7 +600,7 @@ Have your security officer review any use beyond that.
 | `python -m workbench.server` | `--transport stdio\|http`, `--host`, `--port`, `--path` | `stdio`, `127.0.0.1`, `8765`, `/mcp` |
 | `python -m workbench.client` | `--transport stdio\|http`, `--url`, `--trace`, `--no-trace-file`; subcommands `info`, `tools`, `call NAME [JSON] [--term T]` | `stdio`, `http://127.0.0.1:8765/mcp` |
 | `python -m workbench` | `--host`, `--port`, `--no-browser` | `127.0.0.1`, `8700` |
-| `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`; model runs: `--driver scripted\|model`, `--provider scripted\|anthropic\|openai`, `--model`, `--base-url`, `--api-key-env NAME`, `--effort`, `--no-fallbacks`, `--max-turns`), `up`, `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; seed `7` |
+| `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`; model runs: `--driver scripted\|model`, `--provider scripted\|anthropic\|openai`, `--model`, `--base-url`, `--api-key-env NAME`, `--effort`, `--no-fallbacks`, `--max-turns`; zero trust: `--probe`, `--gateway-port`, `--no-gateway`), `up` (`--gateway-port`, `--no-gateway`), `gateway --port [--trace-dir]` (used by run/up), `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; gateway `8800` at `/<ROLE>/mcp`; seed `7` |
 
 Binding to anything but loopback prints a multi-line `WARNING` to stderr (no authentication in week 1).
 
@@ -632,8 +619,8 @@ Binding to anything but loopback prints a multi-line `WARNING` to stderr (no aut
 | `GET /api/trace/export` | | JSON Lines download `mcp-trace.jsonl` |
 | `POST /api/server/start` | `{"port":8765}` | status + `url`; 409 if the port is busy |
 | `POST /api/server/stop` | `{}` | status |
-| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running, driver, model}` (`model` = the WORKBENCH_LLM_* settings, names only, or `{ok:false,error}`); 501 if the scenario package is absent |
-| `POST /api/scenario/start` | `{"ports":{"J2":8802,...}, "driver":"scripted"\|"model"}` (both optional) | snapshot; 400 for a bad driver or model setting; 409 if a run is in progress or a port is busy |
+| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running, driver, model, gateway}` (`gateway` = port or null; hops carry `refused` and `reason`) (`model` = the WORKBENCH_LLM_* settings, names only, or `{ok:false,error}`); 501 if the scenario package is absent |
+| `POST /api/scenario/start` | `{"ports":{"J2":8802,...}, "driver":"scripted"\|"model", "gateway":true, "probe":false}` (all optional) | snapshot; 400 for a bad driver, flag or model setting; 409 if a run is in progress or a port is busy |
 | `POST /api/scenario/decide` | `{"decision":"approve"\|"reject"\|"skip","approver":"..."}` | snapshot; 400 without an approver for approve/reject; 409 if nothing is pending |
 | `POST /api/scenario/stop` | `{}` | snapshot; stops the run and the agents |
 
@@ -1492,7 +1479,8 @@ def test_ui_scenario_model_driver(ui_url: str) -> None:
         snap = http.get("/api/scenario").json()
         assert snap["model"]["ok"] is True and "api_key" not in json.dumps(snap["model"]).replace("api_key_env", "")
 
-        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model"})
+        assert http.post("/api/scenario/start", json={"driver": "model", "probe": "yes"}).status_code == 400
+        started = http.post("/api/scenario/start", json={"ports": ports, "driver": "model", "probe": True})
         assert started.status_code == 200, started.text
         deadline = time.monotonic() + 60
         while (snap := http.get("/api/scenario").json())["status"] != "awaiting_decision":
@@ -1511,6 +1499,10 @@ def test_ui_scenario_model_driver(ui_url: str) -> None:
             time.sleep(0.2)
         assert snap["summary"]["decision"] is None
         assert Path(snap["run_dir"], "MODEL", "transcript.jsonl").is_file()
+        # Slice 4a: the run went through the gateway, and the probes were refused.
+        assert snap["gateway"] == 8800
+        assert all(p["refused"] for p in snap["summary"]["probes"])
+        assert [h["tool"] for h in snap["hops"] if h["refused"]] == ["retask_asset", "retask_asset"]
         http.post("/api/scenario/stop", json={})
 ```
 
@@ -1803,6 +1795,147 @@ def test_tool_schemas_offered_to_models_hide_the_mcp_context(agents: tuple[dict[
         assert "ctx" not in spec.input_schema.get("properties", {})
         assert spec.description.startswith(f"[{route[spec.name][0]}:")
     assert route["J2__retask_asset"] == ("J2", "retask_asset")
+```
+
+### `tests/test_gateway.py`
+
+```python
+"""Slice 4a: per-agent identity and the policy gateway."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx2
+import pytest
+
+from workbench.netutil import find_free_port
+from workbench.scenario import ROLES
+from workbench.scenario.acl import check
+from workbench.scenario.agents import APPROVAL_KEY
+from workbench.scenario.driver import run_model_vignette
+from workbench.scenario.hops import collect_hops
+from workbench.scenario.identity import (
+    AGENT_HEADER,
+    MAX_SKEW_SECONDS,
+    SIGNATURE_HEADER,
+    TIMESTAMP_HEADER,
+    generate_keys,
+    sign,
+    verify_caller,
+)
+from workbench.scenario.llm import LLMConfig
+from workbench.scenario.probes import run_probes
+from workbench.scenario.processes import Launch, launch
+from workbench.scenario.vignette import Host, run_vignette
+
+BODY = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_links"}}'
+
+
+def _signed_headers(keys: dict[str, bytes], agent: str, ts: float, body: bytes = BODY,
+                    path: str = "/J6/mcp") -> dict[str, str]:
+    stamp = f"{ts:.3f}"
+    return {AGENT_HEADER.lower(): agent, TIMESTAMP_HEADER.lower(): stamp, "mcp-method": "tools/call",
+            "mcp-name": "list_links",
+            SIGNATURE_HEADER.lower(): sign(keys[agent], agent, stamp, "POST", path, "tools/call", "list_links", body)}
+
+
+# --- identity ------------------------------------------------------------------
+def test_signature_binds_caller_target_tool_and_body() -> None:
+    keys = generate_keys(["HOST", *ROLES])
+    headers = _signed_headers(keys, "J2", time.time())
+    assert verify_caller(keys, headers, "POST", "/J6/mcp", BODY) == ("J2", None)
+    # Another body, another target path, a stale clock or an unknown agent all fail.
+    assert verify_caller(keys, headers, "POST", "/J6/mcp", BODY.replace(b"list_links", b"list_cyber"))[0] is None
+    assert verify_caller(keys, headers, "POST", "/J2/mcp", BODY)[0] is None
+    stale = _signed_headers(keys, "J2", time.time() - MAX_SKEW_SECONDS - 5)
+    assert "window" in verify_caller(keys, stale, "POST", "/J6/mcp", BODY)[1]
+    forged = {**headers, AGENT_HEADER.lower(): "J9"}
+    assert "unknown agent" in verify_caller(keys, forged, "POST", "/J6/mcp", BODY)[1]
+    # Signed with J3's key but claiming to be J2.
+    other = generate_keys(["HOST", *ROLES])
+    assert "bad signature" in verify_caller(other, headers, "POST", "/J6/mcp", BODY)[1]
+
+
+def test_access_policy_is_default_deny() -> None:
+    assert check("J2", "J6", "tools/call", "list_links", {}) is None
+    assert check("J4", "J2", "tools/call", "all_source_assessment", {}) is None
+    assert check("J4", "J2", "tools/call", "retask_asset", {}) == "policy: J4 may not call J2.retask_asset"
+    assert check("J6", "J2", "tools/list", None, {}) == "policy: J6 has no grant on J2"
+    assert check("J4", "J2", "tools/list", None, {}) is None  # discovery is fine with any grant
+    assert "approval" in check("HOST", "J3", "tools/call", "decide_engagement", {})
+    assert check("HOST", "J3", "tools/call", "decide_engagement", {APPROVAL_KEY: {"approver": "x"}}) is None
+
+
+# --- end to end through the gateway --------------------------------------------
+@pytest.fixture
+def gated(tmp_path: Path) -> Iterator[tuple[Launch, Path]]:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    running = launch("127.0.0.1", {r: find_free_port() for r in ROLES}, 7, run_dir, find_free_port())
+    try:
+        yield running, run_dir
+    finally:
+        running.stop()
+
+
+@pytest.mark.anyio
+async def test_storyline_runs_through_the_gateway(gated: tuple[Launch, Path]) -> None:
+    running, run_dir = gated
+    host = Host(running.urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"),
+                signer=running.host_signer)
+    summary = await run_vignette(host)
+    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in running.urls.items()})
+    assert len(hops) == 22 and not any(h["refused"] for h in hops)
+    assert all(u.startswith(f"http://127.0.0.1:{running.gateway_port}/") for u in running.urls.values())
+    decisions = (run_dir / "GATEWAY" / "decisions.jsonl").read_text()
+    assert '"allowed": false' not in decisions
+
+    results = await run_probes(running.urls, running.direct_urls, running.keys, summary["correlation_id"],
+                               run_dir / "PROBE", lambda _l: None, run_dir / "GATEWAY" / "decisions.jsonl")
+    assert [r["refused"] for r in results] == [True, True, True, True]
+    assert results[0]["reason"] == "policy: J4 may not call J2.retask_asset"
+    assert results[1]["reason"].startswith("identity: unsigned")
+    assert results[2]["reason"].startswith("header mismatch: Mcp-Name")
+    assert "not forwarded by the gateway" in results[3]["reason"]
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in running.urls.items()})
+    refused = [h for h in hops if h["refused"]]
+    assert [(h["from"], h["to"], h["tool"]) for h in refused] == [("J4", "J2", "retask_asset"), ("J3", "J2", "retask_asset")]
+
+    # No key and no signature is written anywhere in the run directory.
+    text = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in run_dir.rglob("*") if p.is_file())
+    assert not any(key.hex() in text for key in running.keys.values())
+    assert '"x-workbench-signature": "<redacted>"' in text.lower()
+
+
+@pytest.mark.anyio
+async def test_model_driven_run_through_the_gateway(gated: tuple[Launch, Path]) -> None:
+    running, run_dir = gated
+    host = Host(running.urls, run_dir / "HOST", lambda _l: None, lambda _n: None, signer=running.host_signer)
+    summary = await run_model_vignette(host, LLMConfig(), None)
+    assert summary["nomination"] == "N-1" and summary["decision"] is None
+    hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in running.urls.items()})
+    assert len(hops) == 21  # the storyline without the decision
+
+
+def test_gateway_refuses_bad_signatures_and_unsigned_clients(gated: tuple[Launch, Path]) -> None:
+    running, _ = gated
+    url = running.urls["J6"]
+    stale = _signed_headers(running.keys, "J2", time.time() - 600)
+    with httpx2.Client(timeout=10) as http:
+        r = http.post(url, content=BODY, headers={**stale, "content-type": "application/json"})
+        assert r.status_code == 403 and "window" in r.json()["error"]
+        r = http.post(url, content=BODY, headers={"content-type": "application/json"})
+        assert r.status_code == 403 and r.json()["refused_by"] == "gateway"
+        # Straight to the agent's own port, even correctly signed for it: refused by the agent.
+        direct = running.direct_urls["J6"]
+        r = http.post(direct, content=BODY, headers={**_signed_headers(running.keys, "J2", time.time(), path="/mcp"),
+                                                       "content-type": "application/json"})
+        assert r.status_code == 403 and r.json()["refused_by"] == "agent"
 ```
 
 ### `tests/test_ui.py`
@@ -3007,6 +3140,7 @@ def make_transport(
     *,
     url: str | None = None,
     stdio_params: StdioServerParameters | None = None,
+    signer: Any = None,
 ) -> Any:
     """Return a traced SDK transport for ``Client``. Nothing connects until ``async with``."""
     if transport == "stdio":
@@ -3014,7 +3148,7 @@ def make_transport(
     if transport == "http":
         if not url:
             raise ValueError("The http transport needs a URL, e.g. http://127.0.0.1:8765/mcp")
-        return traced_http(recorder, url)
+        return traced_http(recorder, url, signer)
     raise ValueError(f"Unknown transport {transport!r}; use 'stdio' or 'http'.")
 
 
@@ -3026,9 +3160,13 @@ async def connect(
     url: str | None = None,
     stdio_params: StdioServerParameters | None = None,
     read_timeout_seconds: float = 30.0,
+    signer: Any = None,
 ) -> AsyncIterator[Client]:
-    """Open a traced MCP connection and yield the connected ``Client``."""
-    target = make_transport(transport, recorder, url=url, stdio_params=stdio_params)
+    """Open a traced MCP connection and yield the connected ``Client``.
+
+    ``signer`` (HTTP only) signs each request; see ``workbench.scenario.identity``.
+    """
+    target = make_transport(transport, recorder, url=url, stdio_params=stdio_params, signer=signer)
     async with Client(target, client_info=CLIENT_INFO, read_timeout_seconds=read_timeout_seconds) as client:
         yield client
 
@@ -3523,7 +3661,9 @@ class HttpCorrelator:
 
 def _redact(headers: dict[str, str]) -> dict[str, str]:
     """Never write credentials into a trace file."""
-    secret = {"authorization", "cookie", "proxy-authorization"}
+    # The scenario's request signatures (slice 4a) are credentials too.
+    secret = {"authorization", "cookie", "proxy-authorization",
+              "x-workbench-signature", "x-workbench-gateway-signature"}
     return {k: ("<redacted>" if k.lower() in secret else v) for k, v in headers.items()}
 
 
@@ -3566,12 +3706,18 @@ async def traced_stdio(
 
 
 @asynccontextmanager
-async def traced_http(recorder: TraceRecorder, url: str) -> AsyncIterator[tuple[Any, Any]]:
-    """A Streamable HTTP transport whose traffic and headers are recorded."""
+async def traced_http(recorder: TraceRecorder, url: str, signer: Any = None) -> AsyncIterator[tuple[Any, Any]]:
+    """A Streamable HTTP transport whose traffic and headers are recorded.
+
+    ``signer`` is an optional httpx2 request hook that adds identity headers
+    (the scenario's slice 4a). It runs first, so the trace shows the headers
+    exactly as sent, with the signature redacted.
+    """
     correlator = HttpCorrelator(recorder)
+    request_hooks = [signer, correlator.on_request] if signer else [correlator.on_request]
     async with httpx2.AsyncClient(
         timeout=HTTP_TIMEOUT,
-        event_hooks={"request": [correlator.on_request], "response": [correlator.on_response]},
+        event_hooks={"request": request_hooks, "response": [correlator.on_response]},
     ) as http_client:
         inner = streamable_http_client(url, http_client=http_client)
         # Outgoing messages are recorded by the request hook (with headers),
@@ -3621,6 +3767,7 @@ CORRELATION_KEY = META_PREFIX + "correlationId"
 CALLER_KEY = META_PREFIX + "callerAgent"
 
 DEFAULT_SEED = 7
+DEFAULT_GATEWAY_PORT = 8800  # slice 4a: the policy gateway in front of J2-J6
 ```
 
 ### `workbench/scenario/world.py`
@@ -4236,10 +4383,11 @@ def correlation_of(ctx: Context) -> str | None:
 class Peers:
     """This agent's MCP connections to the other directorates."""
 
-    def __init__(self, role: str, urls: dict[str, str], recorder: TraceRecorder) -> None:
+    def __init__(self, role: str, urls: dict[str, str], recorder: TraceRecorder, signer: Any = None) -> None:
         self.role = role
         self.urls = urls
         self.recorder = recorder
+        self.signer = signer  # slice 4a: signs each call as this agent (None without the gateway)
 
     async def call(self, ctx: Context, peer: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call ``peer``'s ``tool`` and return its product's ``data``."""
@@ -4248,7 +4396,7 @@ class Peers:
             raise ToolError(f"{self.role} has no connection configured for {peer}.")
         meta = {CORRELATION_KEY: correlation_of(ctx) or "uncorrelated", CALLER_KEY: self.role}
         try:
-            async with connect("http", self.recorder, url=url) as client:
+            async with connect("http", self.recorder, url=url, signer=self.signer) as client:
                 result = await client.call_tool(tool, arguments or {}, meta=meta)
         except ToolError:
             raise
@@ -4616,11 +4764,12 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
 BUILDERS = {"J2": build_j2, "J3": build_j3, "J4": build_j4, "J5": build_j5, "J6": build_j6}
 
 
-def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder) -> MCPServer:
+def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder,
+                signer: Any = None) -> MCPServer:
     """Build one directorate's MCP server, wired to its peers."""
     if role not in BUILDERS:
         raise ValueError(f"Unknown role {role!r}; expected one of {', '.join(BUILDERS)}")
-    return BUILDERS[role](world, Peers(role, peer_urls, recorder))
+    return BUILDERS[role](world, Peers(role, peer_urls, recorder, signer))
 ```
 
 ### `workbench/scenario/policy.py`
@@ -4721,11 +4870,20 @@ class ToolFailed(RuntimeError):
     pass
 
 
+def describe_failure(exc: BaseException) -> str:
+    """One readable line from a (possibly grouped) transport failure."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(describe_failure(e) for e in exc.exceptions)
+    return f"{type(exc).__name__}: {exc}"
+
+
 class Host:
     """The operator console: calls directorates and enforces the approval policy."""
 
-    def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider) -> None:
+    def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider,
+                 signer: Any = None) -> None:
         self.urls = urls
+        self.signer = signer  # slice 4a: signs every call as HOST (None without the gateway)
         self.recorder = TraceRecorder(trace_dir=trace_dir)
         self.correlation_id = f"run-{uuid.uuid4().hex[:8]}"
         self.say = say
@@ -4736,13 +4894,15 @@ class Host:
 
     async def call(self, role: str, tool: str, arguments: dict[str, Any], extra_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         meta = {CORRELATION_KEY: self.correlation_id, CALLER_KEY: "HOST", **(extra_meta or {})}
-        async with connect("http", self.recorder, url=self.urls[role]) as client:
-            if role not in self._annotations:
-                listed = await client.list_tools()
-                self._annotations[role] = {t.name: t.annotations for t in listed.tools}
-            mode, why = mode_for(tool, self._annotations[role].get(tool))
-            self._gate(role, tool, arguments, mode, why, extra_meta)
-            result = await client.call_tool(tool, arguments, meta=meta)
+        if role not in self._annotations:
+            await self.list_tools(role)
+        mode, why = mode_for(tool, self._annotations[role].get(tool))
+        self._gate(role, tool, arguments, mode, why, extra_meta)
+        try:
+            async with connect("http", self.recorder, url=self.urls[role], signer=self.signer) as client:
+                result = await client.call_tool(tool, arguments, meta=meta)
+        except Exception as exc:  # noqa: BLE001 - e.g. refused by the gateway (HTTP 403)
+            raise ToolFailed(f"{role}.{tool}: {describe_failure(exc)}") from exc
         if result.is_error or not result.structured_content:
             text = " ".join(b.text for b in result.content if isinstance(b, TextContent))
             raise ToolFailed(f"{role}.{tool}: {text}")
@@ -4752,7 +4912,7 @@ class Host:
 
     async def list_tools(self, role: str) -> list[Any]:
         """``tools/list`` on one directorate (also caches its annotations for the gate)."""
-        async with connect("http", self.recorder, url=self.urls[role]) as client:
+        async with connect("http", self.recorder, url=self.urls[role], signer=self.signer) as client:
             listed = await client.list_tools()
         self._annotations[role] = {t.name: t.annotations for t in listed.tools}
         return list(listed.tools)
@@ -4880,6 +5040,10 @@ Each participant (the HOST and each directorate) records the calls *it makes*
 in its own trace directory. Every ``tools/call`` carries the run's correlation
 ID in ``_meta``, so filtering all files by that ID and sorting by time gives
 the whole conversation: who called whom, which tool, and whether it failed.
+
+With the gateway (slice 4a), calls it refused never reach an agent, so they
+have no reply in the caller's trace. They come instead from the gateway's own
+``GATEWAY/decisions.jsonl``, marked ``refused`` with the reason.
 """
 
 from __future__ import annotations
@@ -4894,7 +5058,7 @@ from workbench.scenario import CORRELATION_KEY
 def collect_hops(run_dir: Path, correlation_id: str, url_to_role: dict[str, str]) -> list[dict[str, Any]]:
     """Return every tools/call hop for ``correlation_id``, oldest first."""
     hops: list[dict[str, Any]] = []
-    for caller_dir in sorted(p for p in run_dir.iterdir() if p.is_dir()):
+    for caller_dir in sorted(p for p in run_dir.iterdir() if p.is_dir() and p.name not in NOT_CALLERS):
         for path in sorted(caller_dir.glob("*.jsonl")):
             records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
             for i, rec in enumerate(records):
@@ -4908,7 +5072,10 @@ def collect_hops(run_dir: Path, correlation_id: str, url_to_role: dict[str, str]
                     (r for r in records[i + 1:] if r["direction"] == "server->client" and r["id"] == rec["id"] and r["kind"] in ("response", "error")),
                     None,
                 )
-                is_error = bool(response and (response["kind"] == "error" or response["payload"].get("result", {}).get("isError")))
+                status = ((response or {}).get("http") or {}).get("status")
+                if response is None or status == 403:
+                    continue  # refused before it reached a tool: reported once, from the gateway's log below
+                is_error = bool(response["kind"] == "error" or response["payload"].get("result", {}).get("isError"))
                 hops.append({
                     "ts": rec["ts"],
                     "from": caller_dir.name,
@@ -4916,11 +5083,31 @@ def collect_hops(run_dir: Path, correlation_id: str, url_to_role: dict[str, str]
                     "tool": params.get("name"),
                     "arguments": params.get("arguments", {}),
                     "mcp_name_header": ((rec.get("http") or {}).get("mcp_headers") or {}).get("Mcp-Name"),
-                    "status": (response or {}).get("http", {}).get("status") if response else None,
+                    "status": status,
                     "is_error": is_error,
+                    "refused": False,
                 })
+    hops.extend(_refusals(run_dir / "GATEWAY" / "decisions.jsonl", correlation_id))
     hops.sort(key=lambda h: h["ts"])
     return hops
+
+
+NOT_CALLERS = {"GATEWAY", "MODEL"}
+
+
+def _refusals(path: Path, correlation_id: str) -> list[dict[str, Any]]:
+    """tools/call requests the gateway refused for this run."""
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        d = json.loads(line)
+        if d.get("allowed") or d.get("method") != "tools/call" or d.get("correlation_id") != correlation_id:
+            continue
+        out.append({"ts": d["ts"], "from": d["caller"], "to": d["target"], "tool": d["tool"], "arguments": {},
+                    "mcp_name_header": None, "status": d["status"], "is_error": True, "refused": True,
+                    "reason": d["reason"]})
+    return out
 
 
 def render_hops(hops: list[dict[str, Any]]) -> str:
@@ -4931,7 +5118,8 @@ def render_hops(hops: list[dict[str, Any]]) -> str:
         level = depth.get(hop["from"], 1)
         depth[hop["to"]] = level + 1
         args = ", ".join(f"{k}={v}" for k, v in hop["arguments"].items() if k != "reason" and k != "rationale")
-        flag = "  [tool error]" if hop["is_error"] else ""
+        flag = f"  [refused by the gateway: {hop['reason']}]" if hop.get("refused") else (
+            "  [tool error]" if hop["is_error"] else "")
         lines.append(f"{n:>3}  {hop['from']:<5} -> {hop['to']:<4}  {'  ' * level}{hop['tool']}({args}){flag}")
     return "\n".join(lines)
 ```
@@ -4952,7 +5140,9 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from workbench import DEFAULT_MCP_PATH
 from workbench.netutil import port_is_open
@@ -4979,32 +5169,70 @@ class AgentStartError(RuntimeError):
     """The directorate agents could not be started."""
 
 
-def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None) -> list[subprocess.Popen[bytes]]:
-    """Start one process per directorate and wait until all are listening."""
-    busy = [f"{r}:{p}" for r, p in ports.items() if port_is_open(host, p)]
+def gateway_url(base: str, role: str) -> str:
+    """An agent's address behind the gateway, e.g. http://127.0.0.1:8800/J2/mcp."""
+    return f"{base}/{role}{DEFAULT_MCP_PATH}"
+
+
+def _spawn(name: str, args: list[str], env: dict[str, str], run_dir: Path | None) -> subprocess.Popen[bytes]:
+    if run_dir is None:
+        return subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The child inherits its own handle; close ours at once so Windows can
+    # later delete or move the run directory.
+    with open(run_dir / f"{name}.log", "wb") as log:
+        return subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log)
+
+
+def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None, *,
+                 gateway_port: int | None = None, keys: dict[str, bytes] | None = None,
+                 ) -> list[subprocess.Popen[bytes]]:
+    """Start one process per directorate (and the gateway, if asked) and wait until all listen.
+
+    With ``gateway_port`` (slice 4a), each agent gets only its own key and the
+    gateway's verification key, reaches its peers through the gateway, and
+    accepts only gateway-forwarded requests; the gateway gets every key.
+    """
+    from workbench.scenario.identity import ENV_AGENT_KEY, ENV_ALL_KEYS, ENV_GATEWAY_KEY, GATEWAY, keys_to_env
+
+    listen = dict(ports)
+    if gateway_port is not None:
+        if keys is None:
+            raise ValueError("a gateway needs the participants' keys")
+        listen[GATEWAY] = gateway_port
+    busy = [f"{r}:{p}" for r, p in listen.items() if port_is_open(host, p)]
     if busy:
         raise AgentStartError(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or choose other ports.")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
+    base_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
     port_arg = ",".join(f"{r}={p}" for r, p in ports.items())
-    procs = []
+    procs: list[subprocess.Popen[bytes]] = []
+    names: list[str] = []
     for role in ROLES:
         args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
                 "--ports", port_arg, "--seed", str(seed)]
-        if run_dir is None:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-            continue
-        args += ["--trace-dir", str(run_dir / role)]
-        # The child inherits its own handle; close ours at once so Windows can
-        # later delete or move the run directory.
-        with open(run_dir / f"{role}.log", "wb") as log:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log))
+        env = dict(base_env)
+        if gateway_port is not None:
+            assert keys is not None
+            args += ["--gateway", f"http://{host}:{gateway_port}"]
+            env[ENV_AGENT_KEY] = keys[role].hex()
+            env[ENV_GATEWAY_KEY] = keys[GATEWAY].hex()
+        if run_dir is not None:
+            args += ["--trace-dir", str(run_dir / role)]
+        procs.append(_spawn(role, args, env, run_dir))
+        names.append(role)
+    if gateway_port is not None:
+        assert keys is not None
+        args = [sys.executable, "-m", "workbench.scenario", "gateway", "--host", host, "--port", str(gateway_port),
+                "--ports", port_arg]
+        if run_dir is not None:
+            args += ["--trace-dir", str(run_dir / GATEWAY)]
+        procs.append(_spawn(GATEWAY, args, {**base_env, ENV_ALL_KEYS: keys_to_env(keys)}, run_dir))
+        names.append(GATEWAY)
     deadline = time.monotonic() + 30
-    for role, proc in zip(ROLES, procs):
-        while not port_is_open(host, ports[role]):
+    for name, proc in zip(names, procs):
+        while not port_is_open(host, listen[name]):
             if proc.poll() is not None or time.monotonic() > deadline:
                 stop_agents(procs)
-                raise AgentStartError(f"{role} agent failed to start on port {ports[role]}; see its log.")
+                raise AgentStartError(f"{name} failed to start on port {listen[name]}; see its log.")
             time.sleep(0.1)
     return procs
 
@@ -5017,6 +5245,44 @@ def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@dataclass
+class Launch:
+    """A running set of agents: processes, the URLs callers should use, and keys.
+
+    ``urls`` go through the gateway when there is one; ``direct_urls`` are the
+    agents' own ports. ``keys`` stay in this process's memory only.
+    """
+
+    procs: list[subprocess.Popen[bytes]]
+    urls: dict[str, str]
+    direct_urls: dict[str, str]
+    gateway_port: int | None = None
+    keys: dict[str, bytes] = field(default_factory=dict, repr=False)
+
+    @property
+    def host_signer(self) -> Any:
+        from workbench.scenario.identity import Signer
+
+        return Signer("HOST", self.keys["HOST"]) if self.keys else None
+
+    def stop(self) -> None:
+        stop_agents(self.procs)
+
+
+def launch(host: str, ports: dict[str, int], seed: int, run_dir: Path | None,
+           gateway_port: int | None = None) -> Launch:
+    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a)."""
+    direct = {r: agent_url(host, p) for r, p in ports.items()}
+    if gateway_port is None:
+        return Launch(start_agents(host, ports, seed, run_dir), direct, direct)
+    from workbench.scenario.identity import generate_keys
+
+    keys = generate_keys(["HOST", *ROLES])
+    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys)
+    urls = {r: gateway_url(f"http://{host}:{gateway_port}", r) for r in ports}
+    return Launch(procs, urls, direct, gateway_port, keys)
 ```
 
 ### `workbench/scenario/llm.py`
@@ -5671,6 +5937,504 @@ class _ScriptedWithBrief:
         self._inner.add_tool_results(results)
 ```
 
+### `workbench/scenario/identity.py`
+
+```python
+"""Slice 4a: an identity for every participant, proved on every HTTP request.
+
+Until slice 4a any process that could reach an agent's port could call any of
+its tools, and the ``callerAgent`` value in ``_meta`` was only a claim. Now:
+
+* At the start of a run the host generates one random secret key per
+  participant (HOST, J2-J6) and one for the gateway. Keys live in memory; each
+  agent process receives only its own key (and the gateway's verification
+  key) through its environment. Keys are never written to disk, logs, traces
+  or summaries.
+* Every outgoing MCP request is signed. The signature is an HMAC-SHA256 over
+  the caller's name, a timestamp, the HTTP method and path, the ``Mcp-Method``
+  and ``Mcp-Name`` headers and a SHA-256 of the body. Changing any of them
+  (another tool, another target, other arguments) breaks the signature.
+* The gateway (``gateway.py``) checks the signature before anything else, and
+  agents accept requests only when the gateway has countersigned them.
+
+Why HMAC and not certificates? Everything here runs on one machine, so a
+shared secret per participant is the smallest thing that teaches the idea
+(identity proved per request) with only the standard library. Slice 4b adds
+public-key signatures, where the verifier must not be able to sign.
+
+Limits, on purpose: there is no replay cache (a captured request can be
+replayed for up to ``MAX_SKEW_SECONDS``), and anyone who can read a process's
+environment can read its key. Both are fine for a local teaching exercise and
+both are what a real deployment would replace (mutual TLS, a key service).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import httpx2
+
+AGENT_HEADER = "X-Workbench-Agent"
+TIMESTAMP_HEADER = "X-Workbench-Timestamp"
+SIGNATURE_HEADER = "X-Workbench-Signature"
+GATEWAY_SIGNATURE_HEADER = "X-Workbench-Gateway-Signature"
+SECRET_HEADERS = {SIGNATURE_HEADER.lower(), GATEWAY_SIGNATURE_HEADER.lower()}
+
+MAX_SKEW_SECONDS = 60
+GATEWAY = "GATEWAY"
+
+# Environment variables used to hand keys to child processes (hex encoded).
+ENV_AGENT_KEY = "WORKBENCH_AGENT_KEY"        # an agent's own key
+ENV_GATEWAY_KEY = "WORKBENCH_GATEWAY_KEY"    # the gateway's key (agents verify with it)
+ENV_ALL_KEYS = "WORKBENCH_PARTICIPANT_KEYS"  # JSON {role: hex}; the gateway only
+
+
+def generate_keys(roles: list[str]) -> dict[str, bytes]:
+    """One fresh 256-bit key per participant, plus the gateway's."""
+    return {role: secrets.token_bytes(32) for role in [*roles, GATEWAY]}
+
+
+def keys_to_env(keys: Mapping[str, bytes]) -> str:
+    return json.dumps({role: key.hex() for role, key in keys.items()})
+
+
+def keys_from_env(text: str) -> dict[str, bytes]:
+    return {role: bytes.fromhex(h) for role, h in json.loads(text).items()}
+
+
+def key_from_env(name: str) -> bytes | None:
+    value = os.environ.get(name)
+    return bytes.fromhex(value) if value else None
+
+
+def _canonical(agent: str, ts: str, method: str, path: str, mcp_method: str, mcp_name: str, body: bytes) -> bytes:
+    """The exact bytes that are signed. One field per line, body as a digest."""
+    digest = hashlib.sha256(body).hexdigest()
+    return "\n".join([agent, ts, method.upper(), path, mcp_method, mcp_name, digest]).encode()
+
+
+def sign(key: bytes, agent: str, ts: str, method: str, path: str, mcp_method: str, mcp_name: str, body: bytes) -> str:
+    return hmac.new(key, _canonical(agent, ts, method, path, mcp_method, mcp_name, body), hashlib.sha256).hexdigest()
+
+
+def fresh(ts: str, now: float | None = None) -> bool:
+    try:
+        return abs((now or time.time()) - float(ts)) <= MAX_SKEW_SECONDS
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class Signer:
+    """Signs outgoing requests as ``agent``. Used as an httpx2 request hook."""
+
+    agent: str
+    key: bytes
+
+    async def __call__(self, request: httpx2.Request) -> None:
+        ts = f"{time.time():.3f}"
+        request.headers[AGENT_HEADER] = self.agent
+        request.headers[TIMESTAMP_HEADER] = ts
+        request.headers[SIGNATURE_HEADER] = sign(
+            self.key, self.agent, ts, request.method, request.url.path,
+            request.headers.get("mcp-method", ""), request.headers.get("mcp-name", ""), request.content or b"")
+
+
+def verify_caller(keys: Mapping[str, bytes], headers: Mapping[str, str], method: str, path: str,
+                  body: bytes) -> tuple[str | None, str | None]:
+    """Check a caller's signature. Returns (agent, None) or (None, reason)."""
+    agent = headers.get(AGENT_HEADER.lower())
+    ts = headers.get(TIMESTAMP_HEADER.lower(), "")
+    signature = headers.get(SIGNATURE_HEADER.lower(), "")
+    if not agent or not signature:
+        return None, "unsigned request: no agent identity"
+    key = keys.get(agent)
+    if key is None or agent == GATEWAY:
+        return None, f"unknown agent {agent!r}"
+    if not fresh(ts):
+        return None, "timestamp missing or outside the allowed window"
+    expected = sign(key, agent, ts, method, path, headers.get("mcp-method", ""), headers.get("mcp-name", ""), body)
+    if not hmac.compare_digest(expected, signature):
+        return None, f"bad signature for {agent}"
+    return agent, None
+
+
+def gateway_sign(key: bytes, agent: str, ts: str, method: str, path: str, body: bytes) -> str:
+    """The gateway's countersignature on a request it forwards to an agent."""
+    return sign(key, GATEWAY, ts, method, path, agent, "", body)
+
+
+def verify_gateway(key: bytes, headers: Mapping[str, str], method: str, path: str, body: bytes) -> str | None:
+    """An agent's check that the gateway forwarded this request. Returns a reason, or None if valid."""
+    ts = headers.get(TIMESTAMP_HEADER.lower(), "")
+    agent = headers.get(AGENT_HEADER.lower(), "")
+    signature = headers.get(GATEWAY_SIGNATURE_HEADER.lower(), "")
+    if not signature:
+        return "not forwarded by the gateway"
+    if not fresh(ts):
+        return "timestamp missing or outside the allowed window"
+    if not hmac.compare_digest(gateway_sign(key, agent, ts, method, path, body), signature):
+        return "bad gateway signature"
+    return None
+
+
+class RequireGateway:
+    """ASGI middleware for an agent: refuse any request the gateway did not forward.
+
+    It reads the request body (to check the countersignature covers it), then
+    replays the same body to the MCP app, which never knows it was checked.
+    """
+
+    def __init__(self, app, key: bytes) -> None:  # noqa: ANN001 - any ASGI app
+        self.app = app
+        self.key = key
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001 - ASGI signature
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        chunks = []
+        while True:
+            message = await receive()
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body"):
+                break
+        body = b"".join(chunks)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        reason = verify_gateway(self.key, headers, scope["method"], scope["path"], body)
+        if reason:
+            payload = json.dumps({"error": reason, "refused_by": "agent"}).encode()
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())]})
+            await send({"type": "http.response.body", "body": payload})
+            return
+        replayed = False
+
+        async def replay():  # noqa: ANN202
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+```
+
+### `workbench/scenario/acl.py`
+
+```python
+"""Slice 4a: who may call which tool. Owned by the host's operator; default deny.
+
+The approval policy (``policy.py``) decides whether a *person* must be
+involved. This table decides whether a *caller* may make the call at all, and
+it is enforced by the gateway, outside every agent, so a misbehaving or
+compromised agent cannot grant itself access. It is the zero-trust idea in
+miniature: no caller is trusted for being on the network; every call is
+checked against an explicit grant.
+
+Each entry is (caller, target) -> the tools it may call. ``ALL`` means every
+tool. Anything not listed is refused. Discovery (``server/discover``,
+``tools/list``, ``ping``) and notifications are allowed between pairs that
+have at least one grant, because a client must discover a server to call it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from workbench.scenario.agents import APPROVAL_KEY
+
+ALL = "*"
+
+GRANTS: dict[tuple[str, str], set[str]] = {
+    # The operator console runs the storyline (approvals are enforced separately).
+    ("HOST", "J2"): {ALL},
+    ("HOST", "J3"): {ALL},
+    ("HOST", "J4"): {ALL},
+    ("HOST", "J5"): {ALL},
+    ("HOST", "J6"): {ALL},
+    # Agent to agent: only what the staff work needs.
+    ("J2", "J6"): {"list_links", "get_link_status", "list_cyber_events"},
+    ("J3", "J2"): {"all_source_assessment"},
+    ("J3", "J4"): {"check_route_sustainment"},
+    ("J3", "J5"): {"assess_plan_impact"},
+    ("J4", "J2"): {"all_source_assessment"},
+    ("J5", "J2"): {"all_source_assessment"},
+}
+
+DISCOVERY = {"server/discover", "tools/list", "ping"}
+
+
+def check(caller: str, target: str, method: str, tool: str | None, meta: dict[str, Any] | None) -> str | None:
+    """Return None if allowed, otherwise the reason for refusing."""
+    grant = GRANTS.get((caller, target))
+    if grant is None:
+        return f"policy: {caller} has no grant on {target}"
+    if method in DISCOVERY or method.startswith("notifications/"):
+        return None
+    if method != "tools/call":
+        return f"policy: {method} is not allowed from {caller} to {target}"
+    if ALL not in grant and tool not in grant:
+        return f"policy: {caller} may not call {target}.{tool}"
+    # The irreversible step needs a human approval record, whoever calls it.
+    if tool == "decide_engagement" and not (meta or {}).get(APPROVAL_KEY):
+        return "policy: decide_engagement requires a human approval record"
+    return None
+```
+
+### `workbench/scenario/gateway.py`
+
+```python
+"""Slice 4a: the policy gateway, one checkpoint in front of every agent.
+
+All agent traffic goes to ``http://127.0.0.1:8800/<ROLE>/mcp``. For each
+request the gateway:
+
+1. verifies the caller's signature (``identity.py``): who is calling;
+2. reads the body's JSON-RPC method and tool name and checks they match the
+   ``Mcp-Method`` and ``Mcp-Name`` headers. Those headers exist so that
+   infrastructure like this can route and filter *without* parsing bodies;
+   a gateway that trusted them blindly could be fooled by a caller that says
+   one thing in the header and does another in the body;
+3. checks that ``callerAgent`` in ``_meta`` is the signed caller (no
+   impersonation inside the message);
+4. applies the access policy (``acl.py``), default deny;
+5. forwards the request unchanged, adding its own countersignature, and
+   streams the response back unchanged.
+
+A refusal is a plain HTTP 403 with a short JSON reason: the gateway never
+builds or rewrites JSON-RPC. Every decision, allowed or refused, is appended
+to ``decisions.jsonl`` in its trace directory (no keys, no signatures), and
+the hop table and the Scenario tab show refusals from there.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx2
+from starlette.applications import Starlette
+from starlette.background import BackgroundTask
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
+from workbench.scenario.acl import check
+from workbench.trace.recorder import utc_timestamp
+from workbench.scenario.identity import (
+    AGENT_HEADER,
+    GATEWAY,
+    GATEWAY_SIGNATURE_HEADER,
+    TIMESTAMP_HEADER,
+    gateway_sign,
+    verify_caller,
+)
+
+# Headers that describe one HTTP hop and must not be copied to the next.
+HOP_BY_HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "te", "upgrade",
+              "proxy-authorization", "proxy-connection"}
+
+
+def _jsonrpc_fields(body: bytes) -> tuple[str | None, str | None, dict[str, Any]]:
+    """(method, tool name, _meta) from a JSON-RPC body; Nones if it is not one."""
+    try:
+        data = json.loads(body or b"null")
+    except ValueError:
+        return None, None, {}
+    if not isinstance(data, dict):
+        return None, None, {}
+    params = data.get("params") if isinstance(data.get("params"), dict) else {}
+    tool = params.get("name") if data.get("method") == "tools/call" else None
+    return data.get("method"), tool, params.get("_meta") or {}
+
+
+def build_gateway(agent_urls: dict[str, str], keys: dict[str, bytes], trace_dir: Path | None) -> Starlette:
+    """The gateway app. ``agent_urls`` are the agents' own (loopback) URLs."""
+    log_path = trace_dir / "decisions.jsonl" if trace_dir else None
+    if log_path:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    state: dict[str, httpx2.AsyncClient] = {}
+
+    def record(entry: dict[str, Any]) -> None:
+        if log_path is None:
+            return
+        entry = {"ts": utc_timestamp(), "marking": MARKING, **entry}
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+    def refuse(status: int, reason: str, entry: dict[str, Any]) -> Response:
+        record({**entry, "allowed": False, "status": status, "reason": reason})
+        return JSONResponse({"error": reason, "refused_by": "gateway"}, status_code=status)
+
+    async def forward(request: Request) -> Response:
+        target = request.path_params["role"]
+        body = await request.body()
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        method, tool, meta = _jsonrpc_fields(body)
+        entry = {"caller": headers.get(AGENT_HEADER.lower()) or "UNSIGNED", "target": target,
+                 "method": method, "tool": tool, "correlation_id": meta.get(CORRELATION_KEY)}
+        if target not in agent_urls:
+            return refuse(404, f"no agent {target!r} behind this gateway", entry)
+
+        # 1. Who is calling?
+        caller, why = verify_caller(keys, headers, request.method, request.url.path, body)
+        if caller is None:
+            return refuse(403, f"identity: {why}", entry)
+        # 2. Do the routing headers tell the truth about the body?
+        if method is not None:
+            if headers.get("mcp-method") != method:
+                return refuse(403, f"header mismatch: Mcp-Method {headers.get('mcp-method')!r} but body says {method!r}", entry)
+            if tool is not None and headers.get("mcp-name") != tool:
+                return refuse(403, f"header mismatch: Mcp-Name {headers.get('mcp-name')!r} but body calls {tool!r}", entry)
+        # 3. No impersonation inside the message.
+        claimed = meta.get(CALLER_KEY)
+        if claimed is not None and claimed != caller:
+            return refuse(403, f"identity: _meta says {claimed!r} but the request is signed by {caller}", entry)
+        # 4. Is this caller allowed this call?
+        if method is not None and (why := check(caller, target, method, tool, meta)):
+            return refuse(403, why, entry)
+
+        # 5. Forward unchanged, countersigned; stream the answer back unchanged.
+        out_headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+        upstream_path = httpx2.URL(agent_urls[target]).path
+        out_headers[GATEWAY_SIGNATURE_HEADER] = gateway_sign(
+            keys[GATEWAY], caller, headers.get(TIMESTAMP_HEADER.lower(), ""), request.method, upstream_path, body)
+        client = state["client"]
+        upstream = await client.send(
+            client.build_request(request.method, agent_urls[target], headers=out_headers, content=body), stream=True)
+        if method is not None:
+            record({**entry, "caller": caller, "allowed": True, "status": upstream.status_code, "reason": "allowed"})
+        passthrough = {k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP}
+        return StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code, headers=passthrough,
+                                 background=BackgroundTask(upstream.aclose))
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with httpx2.AsyncClient(timeout=httpx2.Timeout(30.0, read=300.0)) as client:
+            state["client"] = client
+            yield
+
+    return Starlette(routes=[Route("/{role}/mcp", forward, methods=["GET", "POST", "DELETE"])], lifespan=lifespan)
+```
+
+### `workbench/scenario/probes.py`
+
+```python
+"""Slice 4a: show that the gateway and the agents refuse what they should.
+
+``run --probe`` (and the Scenario tab's probe option) makes four calls after
+the storyline, each of which must be refused:
+
+1. J4, with a valid identity, asks J2 to retask an asset. J4 may only ask J2
+   for assessments, so the gateway's policy refuses it.
+2. A caller with no identity asks J2 for its requirements: refused, unsigned.
+3. J3 signs a request whose Mcp-Name header says ``all_source_assessment``
+   (which J3 may call) while the body calls ``retask_asset``: refused, the
+   headers do not match the body.
+4. HOST, signed, goes straight to J2's own port and skips the gateway: J2
+   refuses, because only gateway-forwarded requests get in.
+
+The probes use the keys the host generated for this run. That is deliberate
+and is itself a lesson: whoever holds a key *is* that agent to the gateway,
+so keys must be protected as carefully as the agents themselves.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx2
+
+from workbench.client import connect
+from workbench.scenario import CALLER_KEY, CORRELATION_KEY
+from workbench.scenario.identity import Signer
+from workbench.scenario.vignette import describe_failure
+from workbench.trace import TraceRecorder
+
+
+class _LyingSigner(Signer):
+    """Signs honestly, but first rewrites Mcp-Name to a tool the caller may use."""
+
+    claimed_tool: str = "all_source_assessment"
+
+    async def __call__(self, request: httpx2.Request) -> None:
+        if request.headers.get("mcp-method") == "tools/call":
+            request.headers["Mcp-Name"] = self.claimed_tool
+        await super().__call__(request)
+
+
+async def _attempt(url: str, tool: str, arguments: dict[str, Any], meta: dict[str, Any], recorder: TraceRecorder,
+                   signer: Any) -> str:
+    """Make one call; return 'ALLOWED' or the failure text."""
+    try:
+        async with connect("http", recorder, url=url, signer=signer) as client:
+            result = await client.call_tool(tool, arguments, meta=meta)
+    except Exception as exc:  # noqa: BLE001 - the refusal is the expected outcome
+        return describe_failure(exc)
+    return "ALLOWED (tool error)" if result.is_error else "ALLOWED"
+
+
+def _gateway_reason(decisions: Path | None, seen: int) -> tuple[str | None, int]:
+    """The reason of the first refusal logged after line ``seen``, and the new line count."""
+    if decisions is None or not decisions.is_file():
+        return None, seen
+    lines = decisions.read_text(encoding="utf-8").splitlines()
+    reason = next((json.loads(x)["reason"] for x in lines[seen:] if not json.loads(x)["allowed"]), None)
+    return reason, len(lines)
+
+
+async def run_probes(gateway_urls: dict[str, str], direct_urls: dict[str, str], keys: dict[str, bytes],
+                     correlation_id: str, trace_dir: Path | None, say: Any,
+                     decisions: Path | None = None) -> list[dict[str, Any]]:
+    """Run the four probes; report each outcome. Returns a list for the summary.
+
+    ``decisions`` is the gateway's decision log, used to show *why* it refused.
+    """
+    recorder = TraceRecorder(trace_dir=trace_dir)
+    _, seen = _gateway_reason(decisions, 0)
+
+    def meta(caller: str) -> dict[str, Any]:
+        return {CORRELATION_KEY: correlation_id, CALLER_KEY: caller}
+
+    probes = [
+        ("J4 (signed) asks J2 to retask an asset", gateway_urls["J2"], "retask_asset",
+         {"asset_id": "UAS-2", "nai_id": "NAI-01", "reason": "probe"}, meta("J4"), Signer("J4", keys["J4"])),
+        ("an unsigned caller asks J2 for its requirements", gateway_urls["J2"], "list_requirements", {},
+         meta("J2"), None),
+        ("J3 signs Mcp-Name all_source_assessment but the body calls retask_asset", gateway_urls["J2"],
+         "retask_asset", {"asset_id": "UAS-2", "nai_id": "NAI-01", "reason": "probe"}, meta("J3"),
+         _LyingSigner("J3", keys["J3"])),
+        ("HOST (signed) skips the gateway and calls J2's own port", direct_urls["J2"], "list_requirements", {},
+         meta("HOST"), Signer("HOST", keys["HOST"])),
+    ]
+    say("8. Probes: calls the gateway or the agents must refuse")
+    results = []
+    for n, (what, url, tool, args, m, signer) in enumerate(probes, 1):
+        outcome = await _attempt(url, tool, args, m, recorder, signer)
+        refused = not outcome.startswith("ALLOWED")
+        reason, seen = _gateway_reason(decisions, seen)
+        if refused and reason is None and url in direct_urls.values():
+            # It never passed the gateway, so the gateway logged nothing: the agent refused it.
+            reason = "refused by the agent: not forwarded by the gateway"
+        say(f"   P{n}. {what}: {'REFUSED' if refused else 'NOT REFUSED'}" + (f" ({reason})" if reason else ""))
+        results.append({"probe": what, "refused": refused, "reason": reason, "outcome": outcome})
+    return results
+```
+
 ### `workbench/scenario/runner.py`
 
 ```python
@@ -5706,8 +6470,9 @@ import anyio
 import anyio.abc
 
 from workbench import DEFAULT_HOST
-from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
-from workbench.scenario.processes import AgentStartError, agent_url, start_agents, stop_agents
+from workbench.scenario import DEFAULT_GATEWAY_PORT, DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.probes import run_probes
+from workbench.scenario.processes import AgentStartError, Launch, launch, stop_agents
 from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import LLMConfig, LLMConfigError
@@ -5740,6 +6505,8 @@ class ScenarioRunner:
         self.urls: dict[str, str] = {}
         self.host: Host | None = None
         self.driver = "scripted"
+        self.launch: Launch | None = None
+        self.probe = False
         self.config: LLMConfig | None = None
         self._decided = anyio.Event()
         self._choice: Choice = None
@@ -5761,6 +6528,7 @@ class ScenarioRunner:
             "decision": self.decision,
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
+            "gateway": self.launch.gateway_port if self.launch else None,
             "driver": self.driver,
             "model": model_settings(),
         }
@@ -5775,7 +6543,8 @@ class ScenarioRunner:
         return hops
 
     async def start(self, task_group: anyio.abc.TaskGroup, ports: dict[str, int] | None = None,
-                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted") -> None:
+                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST, driver: str = "scripted",
+                    gateway: bool = True, probe: bool = False, gateway_port: int = DEFAULT_GATEWAY_PORT) -> None:
         if self.status in ("starting", "running", "awaiting_decision"):
             raise RuntimeError("A scenario run is already in progress. Stop it first.")
         if driver not in ("scripted", "model"):
@@ -5787,20 +6556,23 @@ class ScenarioRunner:
         await self.stop(final_status="idle")
         ports = {**DEFAULT_PORTS, **(ports or {})}
         self._reset()
-        self.driver, self.config = driver, config
+        self.driver, self.config, self.probe = driver, config, probe and gateway
         self.status = "starting"
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
         self.run_dir = self.trace_root / stamp
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.urls = {r: agent_url(host, p) for r, p in ports.items()}
-        self.say(f"Starting J2-J6 on ports {', '.join(str(ports[r]) for r in ROLES)}...")
+        where = f" behind the gateway on port {gateway_port}" if gateway else ""
+        self.say(f"Starting J2-J6 on ports {', '.join(str(ports[r]) for r in ROLES)}{where}...")
         try:
-            self._procs = await anyio.to_thread.run_sync(start_agents, host, ports, seed, self.run_dir)
+            self.launch = await anyio.to_thread.run_sync(
+                launch, host, ports, seed, self.run_dir, gateway_port if gateway else None)
+            self._procs = self.launch.procs
+            self.urls = self.launch.urls
         except AgentStartError as exc:
             self.status, self.error = "failed", str(exc)
             self.say(f"Could not start the agents: {exc}")
             raise RuntimeError(str(exc)) from exc
-        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide)
+        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer)
         self.status = "running"
         task_group.start_soon(self._run)
 
@@ -5857,8 +6629,17 @@ class ScenarioRunner:
                     self.summary = await run_model_vignette(self.host, self.config,
                                                             self.run_dir / "MODEL" / "transcript.jsonl")
                 self.summary["approvals"] = self.host.approvals
+                if self.probe and self.launch is not None:
+                    self.summary["probes"] = await run_probes(
+                        self.urls, self.launch.direct_urls, self.launch.keys, self.host.correlation_id,
+                        self.run_dir / "PROBE", self.say, self.run_dir / "GATEWAY" / "decisions.jsonl")
                 self.status = "finished"
-                self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
+                if self.launch is not None and self.launch.gateway_port:
+                    self.say("Run finished. The agents are still up behind the gateway. The Workbench tab is an unsigned "
+                             "client, so the gateway refuses it (HTTP 403); start without the gateway to call tools "
+                             "by hand. Press Stop when done.")
+                else:
+                    self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
             except Exception as exc:  # noqa: BLE001 - shown in the UI
                 self.status, self.error = "failed", f"{type(exc).__name__}: {exc}"
                 self.say(f"Run failed: {self.error}")
@@ -5896,6 +6677,7 @@ Commands::
     python -m workbench.scenario run --driver model --provider openai \
         --base-url https://llm.example.internal/v1 --model your-model --api-key-env LLM_KEY
     python -m workbench.scenario up                 # start J2-J6 and keep them running (Ctrl+C)
+    python -m workbench.scenario run --probe        # slice 4a: show calls the gateway refuses
     python -m workbench.scenario serve --role J2    # one agent (used by run/up)
     python -m workbench.scenario world              # print the synthetic world as JSON
 
@@ -5907,6 +6689,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -5916,11 +6699,12 @@ import anyio
 
 from workbench import DEFAULT_HOST, DEFAULT_MCP_PATH
 from workbench.netutil import warn_if_exposed
-from workbench.scenario import DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario import DEFAULT_GATEWAY_PORT, DEFAULT_SEED, MARKING, ROLES
 from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops, render_hops
 from workbench.scenario.llm import DEFAULT_ANTHROPIC_MODEL, PROVIDERS, LLMConfig, LLMConfigError
-from workbench.scenario.processes import AgentStartError, agent_url, parse_ports, start_agents, stop_agents
+from workbench.scenario.probes import run_probes
+from workbench.scenario.processes import AgentStartError, agent_url, gateway_url, launch, parse_ports
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
 from workbench.scenario.world import build_world
 from workbench.trace import TraceRecorder
@@ -5929,28 +6713,63 @@ def cmd_serve(args: argparse.Namespace) -> None:
     from workbench.scenario.agents import build_agent
 
     ports = parse_ports(args.ports)
-    urls = {r: agent_url(args.host, p) for r, p in ports.items() if r != args.role}
     recorder = TraceRecorder(trace_dir=Path(args.trace_dir) if args.trace_dir else None)
-    server = build_agent(args.role, build_world(args.seed), urls, recorder)
     warn_if_exposed(args.host, f"The {args.role} agent")
     print(f"{args.role} agent ({ROLES[args.role]}): {agent_url(args.host, ports[args.role])}  [{MARKING}]", file=sys.stderr, flush=True)
-    server.run(transport="streamable-http", host=args.host, port=ports[args.role], streamable_http_path=DEFAULT_MCP_PATH)
+    if not args.gateway:
+        urls = {r: agent_url(args.host, p) for r, p in ports.items() if r != args.role}
+        server = build_agent(args.role, build_world(args.seed), urls, recorder)
+        server.run(transport="streamable-http", host=args.host, port=ports[args.role], streamable_http_path=DEFAULT_MCP_PATH)
+        return
+    # Slice 4a: peers are reached through the gateway, every call is signed with
+    # this agent's key, and only requests the gateway countersigned get in.
+    import uvicorn
+
+    from workbench.scenario.identity import ENV_AGENT_KEY, ENV_GATEWAY_KEY, RequireGateway, Signer, key_from_env
+
+    own_key, gateway_key = key_from_env(ENV_AGENT_KEY), key_from_env(ENV_GATEWAY_KEY)
+    if own_key is None or gateway_key is None:
+        raise SystemExit(f"--gateway needs {ENV_AGENT_KEY} and {ENV_GATEWAY_KEY} in the environment (set by run/up).")
+    urls = {r: gateway_url(args.gateway, r) for r in ROLES if r != args.role}
+    server = build_agent(args.role, build_world(args.seed), urls, recorder, Signer(args.role, own_key))
+    app = RequireGateway(server.streamable_http_app(streamable_http_path=DEFAULT_MCP_PATH, host=args.host), gateway_key)
+    uvicorn.run(app, host=args.host, port=ports[args.role], log_config=None)
+
+
+def cmd_gateway(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    from workbench.scenario.gateway import build_gateway
+    from workbench.scenario.identity import ENV_ALL_KEYS, keys_from_env
+
+    text = os.environ.get(ENV_ALL_KEYS)
+    if not text:
+        raise SystemExit(f"The gateway needs {ENV_ALL_KEYS} in the environment (set by run/up).")
+    ports = parse_ports(args.ports)
+    app = build_gateway({r: agent_url(args.host, p) for r, p in ports.items()}, keys_from_env(text),
+                        Path(args.trace_dir) if args.trace_dir else None)
+    warn_if_exposed(args.host, "The gateway")
+    print(f"Gateway: http://{args.host}:{args.port}/<ROLE>/mcp  [{MARKING}]", file=sys.stderr, flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_config=None)
 
 
 def cmd_up(args: argparse.Namespace) -> None:
     ports = parse_ports(args.ports)
-    procs = start_agents(args.host, ports, args.seed, None)
+    running = launch(args.host, ports, args.seed, None, None if args.no_gateway else args.gateway_port)
     print(f"Directorate agents running [{MARKING}]:")
-    for role, port in ports.items():
-        print(f"  {role}  {ROLES[role]:<55} {agent_url(args.host, port)}")
+    for role in ports:
+        print(f"  {role}  {ROLES[role]:<55} {running.urls[role]}")
+    if running.gateway_port:
+        print("Behind the gateway: unsigned callers (such as the workbench UI) are refused with HTTP 403.")
+        print("To explore the agents by hand, use: python -m workbench.scenario up --no-gateway")
     print("Press Ctrl+C to stop them.")
     try:
-        while all(p.poll() is None for p in procs):
+        while all(p.poll() is None for p in running.procs):
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        stop_agents(procs)
+        running.stop()
 
 
 def make_decider(args: argparse.Namespace):
@@ -5986,17 +6805,26 @@ def cmd_run(args: argparse.Namespace) -> None:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = (Path(args.trace_root) if args.trace_root else Path.cwd() / "traces" / "scenario") / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
-    urls = {r: agent_url(args.host, p) for r, p in ports.items()}
     print(f"[{MARKING}]  run directory: {run_dir}")
-    procs = start_agents(args.host, ports, args.seed, run_dir)
+    running = launch(args.host, ports, args.seed, run_dir, None if args.no_gateway else args.gateway_port)
+    urls = running.urls
+    if running.gateway_port:
+        print(f"Gateway on port {running.gateway_port}: every call is signed and checked against the access policy.")
     try:
-        host = Host(urls, run_dir / "HOST", print, make_decider(args))
+        host = Host(urls, run_dir / "HOST", print, make_decider(args), signer=running.host_signer)
         if config is None:
             summary = anyio.run(run_vignette, host)
         else:
             summary = anyio.run(run_model_vignette, host, config, run_dir / "MODEL" / "transcript.jsonl")
+        if args.probe:
+            if not running.gateway_port:
+                print("--probe needs the gateway; skipped.")
+            else:
+                summary["probes"] = anyio.run(run_probes, urls, running.direct_urls, running.keys,
+                                              host.correlation_id, run_dir / "PROBE", print,
+                                              run_dir / "GATEWAY" / "decisions.jsonl")
     finally:
-        stop_agents(procs)
+        running.stop()
     hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in urls.items()})
     table = render_hops(hops)
     print(f"\nAgent-to-agent hops for {summary['correlation_id']} ({len(hops)} tools/call messages):")
@@ -6017,11 +6845,18 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--ports", help="Override ports, e.g. J2=9102,J3=9103 (defaults 8802-8806).")
         p.add_argument("--seed", type=int, default=DEFAULT_SEED, help=f"World seed (default {DEFAULT_SEED}).")
 
+    def gateway_opts(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--gateway-port", type=int, default=DEFAULT_GATEWAY_PORT,
+                       help=f"Policy gateway port (default {DEFAULT_GATEWAY_PORT}).")
+        p.add_argument("--no-gateway", action="store_true",
+                       help="Slice 1-3 behaviour: no identities, agents reachable directly on their ports.")
+
     run = sub.add_parser("run", help="Start the agents, run the storyline, stop them.")
     common(run)
     run.add_argument("--decision", choices=["approve", "reject"], help="Human decision, for unattended runs.")
     run.add_argument("--approver", default="exercise operator", help="Who made the --decision.")
     run.add_argument("--trace-root", help="Where run directories go (default traces/scenario).")
+    run.add_argument("--probe", action="store_true", help="After the run, make four calls the gateway or agents must refuse.")
     model = run.add_argument_group("model-driven runs (slice 3); defaults come from WORKBENCH_LLM_* variables")
     model.add_argument("--driver", choices=["scripted", "model"], default="scripted",
                        help="scripted: the fixed storyline. model: a model chooses the tool calls.")
@@ -6032,17 +6867,26 @@ def main(argv: list[str] | None = None) -> None:
     model.add_argument("--effort", help="Anthropic effort: low, medium (default), high, xhigh, max, or none to omit.")
     model.add_argument("--no-fallbacks", action="store_true", help="Turn off Anthropic server-side refusal fallbacks.")
     model.add_argument("--max-turns", type=int, help="Most model turns before the host stops the loop (default 16).")
+    gateway_opts(run)
     run.set_defaults(func=cmd_run)
 
     up = sub.add_parser("up", help="Start all agents and keep them running.")
     common(up)
+    gateway_opts(up)
     up.set_defaults(func=cmd_up)
 
     serve = sub.add_parser("serve", help="Run one directorate agent.")
     common(serve)
     serve.add_argument("--role", choices=list(ROLES), required=True)
     serve.add_argument("--trace-dir", help="Record this agent's outgoing calls here.")
+    serve.add_argument("--gateway", help="Gateway base URL; reach peers through it and accept only its requests.")
     serve.set_defaults(func=cmd_serve)
+
+    gw = sub.add_parser("gateway", help="Run the policy gateway (used by run/up).")
+    common(gw)
+    gw.add_argument("--port", type=int, default=DEFAULT_GATEWAY_PORT)
+    gw.add_argument("--trace-dir", help="Write the gateway's decisions here.")
+    gw.set_defaults(func=cmd_gateway)
 
     world = sub.add_parser("world", help="Print the synthetic world as JSON.")
     world.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -6089,7 +6933,7 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
     GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
-    POST /api/scenario/start    {"ports": {...}, "driver": "scripted"|"model"}  (both optional) start the run
+    POST /api/scenario/start    {"ports", "driver": "scripted"|"model", "gateway": bool, "probe": bool}  (all optional)
     POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
     POST /api/scenario/stop     stop the run and the agents
 
@@ -6409,11 +7253,14 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             driver = body.get("driver") or "scripted"
             if driver not in ("scripted", "model"):
                 raise ValueError("driver must be scripted or model")
+            gateway, probe = body.get("gateway", True), body.get("probe", False)
+            if not isinstance(gateway, bool) or not isinstance(probe, bool):
+                raise ValueError("gateway and probe must be true or false")
         except (ValueError, TypeError) as exc:
             return _error(str(exc))
         assert state.task_group is not None
         try:
-            await runner.start(state.task_group, ports, driver=driver)
+            await runner.start(state.task_group, ports, driver=driver, gateway=gateway, probe=probe)
         except ValueError as exc:  # includes a bad model configuration
             return _error(str(exc))
         except RuntimeError as exc:
@@ -6618,6 +7465,11 @@ def main(argv: list[str] | None = None) -> None:
         <label><input type="radio" name="scn-driver" value="model"> A model, through the same approval gate</label>
         <p id="scn-model" class="hint"></p>
       </fieldset>
+      <fieldset class="driver">
+        <legend>Zero trust (slice 4a)</legend>
+        <label><input type="checkbox" id="scn-gateway" checked> Signed identities and a policy gateway (port 8800)</label>
+        <label><input type="checkbox" id="scn-probe"> Afterwards, probe the gateway with calls it must refuse</label>
+      </fieldset>
       <div class="row">
         <button id="scn-start" type="button">Start scenario</button>
         <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>
@@ -6821,6 +7673,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 fieldset.driver { border: 1px solid var(--border); border-radius: 6px; padding: .4rem .8rem; margin: .6rem 0; }
 fieldset.driver label { display: inline-flex; gap: .35rem; align-items: center; margin-right: 1.2rem; font-weight: normal; }
 fieldset.driver .hint { margin: .3rem 0 0; }
+.hop.refused .bar { outline: 2px dashed var(--err); outline-offset: -2px; }
 ```
 
 ### `workbench/ui/static/app.js`
@@ -7189,7 +8042,7 @@ function buildLaneHead(roles) {
 function hopRow(hop, n, fresh) {
   const from = LANES.indexOf(hop.from);
   const to = LANES.indexOf(hop.to);
-  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (fresh ? " fresh" : ""));
+  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (hop.refused ? " refused" : "") + (fresh ? " fresh" : ""));
   row.setAttribute("role", "listitem");
   row.append(el("span", "num", String(n)));
   LANES.forEach((_, i) => {
@@ -7208,8 +8061,13 @@ function hopRow(hop, n, fresh) {
   bar.append(el("span", "label", `${hop.tool}(${args})`));
   if (hop.mode === "human_on_loop") bar.append(el("span", "badge mode-on", "human on the loop"));
   if (hop.mode === "human_in_loop") bar.append(el("span", "badge mode-in", "human in the loop"));
-  if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
-  bar.title = `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
+  if (hop.refused) {
+    bar.append(el("span", "badge error", "refused"));
+    bar.append(el("span", "sr-only", ` by the gateway: ${hop.reason}`));
+  }
+  else if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
+  bar.title = hop.refused ? `${hop.from} → ${hop.to}  ${hop.tool}: refused (${hop.reason})`
+    : `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
   row.append(bar);
   return row;
 }
@@ -7337,7 +8195,9 @@ $("scn-start").addEventListener("click", async () => {
   $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
   try {
     const driver = document.querySelector('input[name="scn-driver"]:checked').value;
-    renderScenario(await api("/api/scenario/start", { driver }));
+    const gateway = $("scn-gateway").checked;
+    const probe = gateway && $("scn-probe").checked;
+    renderScenario(await api("/api/scenario/start", { driver, gateway, probe }));
     setScnMessage("");
   } catch (e) {
     setScnMessage(e.message, true);
@@ -7462,6 +8322,7 @@ TEST_FILES = [
     "tests/test_scenario.py",
     "tests/fake_llm.py",
     "tests/test_llm.py",
+    "tests/test_gateway.py",
     "tests/test_ui.py",
 ]
 
@@ -7496,6 +8357,10 @@ APPENDIX_FILES = [
     "workbench/scenario/processes.py",
     "workbench/scenario/llm.py",
     "workbench/scenario/driver.py",
+    "workbench/scenario/identity.py",
+    "workbench/scenario/acl.py",
+    "workbench/scenario/gateway.py",
+    "workbench/scenario/probes.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
@@ -7896,7 +8761,7 @@ python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 python -m pip install -r requirements-llm.lock  # optional: model-driven scenario runs (slice 3)
 
-python -m pytest                                # 77 tests, about 30 seconds
+python -m pytest                                # 82 tests, about 45 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -8108,16 +8973,21 @@ working through the same approval gate (see *Model-driven runs* below).
 draws one swimlane per participant (HOST, J2-J6) and one arrow per `tools/call` as it happens, with the host's
 approval mode on each HOST call, beside the narrative. At the irreversible step the run stops and the
 **decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
-the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. The agents
-stay up afterwards, so you can switch to the Workbench tab, connect over HTTP to `http://127.0.0.1:8802/mcp`
-(J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or closing the UI) shuts them down.
+the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. By default
+the agents run behind the policy gateway (see *Identity and the gateway* below); tick the probe option to see
+the calls it refuses. The agents stay up afterwards. Behind the gateway, the Workbench tab is an unsigned
+client and is refused (HTTP 403); untick the gateway option, run again, and you can connect the Workbench tab
+to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or
+closing the UI) shuts them down.
 
 **From the command line:**
 
 ```powershell
 python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
-python -m workbench.scenario up                      # keep J2-J6 running (Ctrl+C) to explore them from the UI
+python -m workbench.scenario run --probe              # slice 4a: then make four calls that must be refused
+python -m workbench.scenario run --no-gateway         # slices 1-3 behaviour: no identities, direct ports
+python -m workbench.scenario up --no-gateway          # keep J2-J6 running (Ctrl+C) to explore them from the UI
 python -m workbench.scenario world                   # print the synthetic world as JSON
 ```
 
@@ -8242,11 +9112,57 @@ directory, next to the MCP traces.
 **Network:** a model-driven run contacts exactly one extra host, the model endpoint you configure. The
 scripted provider contacts none.
 
+### Identity and the gateway (slice 4a)
+
+Without slice 4a, any process that can reach an agent's port can call any of its tools, and the caller's
+name in `_meta` is only a claim. Kinney's "zero-trust side" asks for more: every call attributable to a
+known agent, and checked against what that agent is allowed to do. Slice 4a adds both, and it is on by
+default (`--no-gateway` turns it off).
+
+* **Identity** (`workbench/scenario/identity.py`). Each run generates a random key per participant (HOST,
+  J2-J6) and one for the gateway. Keys stay in memory; each agent process receives only its own key and the
+  gateway's, through its environment. Every MCP request is signed: an HMAC-SHA256 over the caller's name, a
+  timestamp, the HTTP method and path, the `Mcp-Method` and `Mcp-Name` headers and a SHA-256 of the body. A
+  different tool, target or argument breaks the signature; a timestamp older than 60 s is refused.
+* **The gateway** (`workbench/scenario/gateway.py`, port 8800). All agent traffic goes to
+  `http://127.0.0.1:8800/<ROLE>/mcp`. For each request the gateway verifies the signature, checks that
+  `Mcp-Method` and `Mcp-Name` match the JSON-RPC body (those headers let infrastructure filter without
+  parsing bodies, so a gateway must not trust them blindly), checks that `callerAgent` in `_meta` is the
+  signer, applies the access policy, and forwards the request unchanged with its own countersignature.
+  Agents refuse any request the gateway did not countersign, so the gateway cannot be bypassed.
+* **The access policy** (`workbench/scenario/acl.py`), default deny, owned by the operator:
+
+  | Caller | Target | Allowed tools |
+  |---|---|---|
+  | HOST | J2-J6 | all (`decide_engagement` only with a human approval record) |
+  | J2 | J6 | `list_links`, `get_link_status`, `list_cyber_events` |
+  | J3 | J2 / J4 / J5 | `all_source_assessment` / `check_route_sustainment` / `assess_plan_impact` |
+  | J4, J5 | J2 | `all_source_assessment` |
+  | anything else | | refused |
+
+* **Refusals** are plain HTTP 403 with a JSON reason (the gateway never builds JSON-RPC). Every decision is
+  logged to `GATEWAY/decisions.jsonl`; refused calls appear in the hop table and as dashed red rows in the
+  swimlanes. `run --probe` (or the Scenario tab's probe option) makes four calls that must fail:
+
+  ```
+     P1. J4 (signed) asks J2 to retask an asset: REFUSED (policy: J4 may not call J2.retask_asset)
+     P2. an unsigned caller asks J2 for its requirements: REFUSED (identity: unsigned request: no agent identity)
+     P3. J3 signs Mcp-Name all_source_assessment but the body calls retask_asset: REFUSED (header mismatch ...)
+     P4. HOST (signed) skips the gateway and calls J2's own port: REFUSED (refused by the agent ...)
+  ```
+
+Signatures are redacted from every trace, and keys are never written anywhere (the tests check both).
+**Teaching limits, on purpose:** shared-secret HMAC rather than certificates (everything runs on one
+machine, and it needs only the standard library); no replay cache within the 60 s window; and anyone who can
+read a process's environment can read its key. A real deployment would use mutual TLS or a key service.
+These are teaching controls in a synthetic exercise, not accredited security.
+
 ### Run directory
 
 Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
 each agent's log, `hops.txt`, `summary.json` (assessments, approvals, decision and who made it) and, for a
-model-driven run, `MODEL/transcript.jsonl`.
+model-driven run, `MODEL/transcript.jsonl`. With the gateway: `GATEWAY/decisions.jsonl` and `GATEWAY.log`;
+with `--probe`, the probes' own trace in `PROBE/`.
 
 Before you take this into a secure network, have your security officer review it. It is fictional and
 uses only public doctrine terms, but it does depict a notional staff workflow.
@@ -8272,12 +9188,12 @@ workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
-            llm.py  driver.py
+            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -8325,9 +9241,10 @@ format. Older VS Code builds in the enclave may only understand the second form.
 
 **Scenario slices.** Slice 1 (scripted agents and the command line), slice 2 (the Scenario tab with
 live swimlanes and the decision panel) and slice 3 (a model choosing the calls through the same host policy,
-with Anthropic and OpenAI-compatible adapters) are done. Slice 4: an identity per agent and a gateway
-that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
-human approvals and a tamper-evident trace.
+with Anthropic and OpenAI-compatible adapters) and slice 4a (an identity per agent and a default-deny gateway
+on `Mcp-Method`/`Mcp-Name`) are done. Slice 4b: human approvals signed by the host and verified by J3
+(Ed25519, from the `cryptography` package the SDK already installs), and a hash-chained trace with a
+`verify` command.
 
 **Week 3: an agent loop with a model toggle, for any server.** The scenario's slice 3 already contains the
 loop (`tools/list` → give the tools to a model → run each call with `tools/call` → return the results →
@@ -8352,6 +9269,10 @@ stderr or OpenTelemetry instead of MCP logging.
 
 `docs/handoff/MCP_Workbench_Handoff.md` (with `.docx` and `.pdf` renderings from `scripts/build_handoff.py`) lets a smaller
 model in an air-gapped VS Code rebuild this project stage by stage, with the full source as an appendix.
+
+`docs/handoff/MCP_Workbench_Spec.md` is the compact alternative: a three-page build specification
+(purpose, source article, constraints, components, guardrails) that leaves the implementation to the model.
+Use it as the first prompt and keep the detailed hand-off as reference.
 
 ```powershell
 python scripts/build_handoff.py

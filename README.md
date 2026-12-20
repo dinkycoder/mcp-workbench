@@ -26,7 +26,7 @@ python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 python -m pip install -r requirements-llm.lock  # optional: model-driven scenario runs (slice 3)
 
-python -m pytest                                # 77 tests, about 30 seconds
+python -m pytest                                # 82 tests, about 45 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -238,16 +238,21 @@ working through the same approval gate (see *Model-driven runs* below).
 draws one swimlane per participant (HOST, J2-J6) and one arrow per `tools/call` as it happens, with the host's
 approval mode on each HOST call, beside the narrative. At the irreversible step the run stops and the
 **decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
-the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. The agents
-stay up afterwards, so you can switch to the Workbench tab, connect over HTTP to `http://127.0.0.1:8802/mcp`
-(J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or closing the UI) shuts them down.
+the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. By default
+the agents run behind the policy gateway (see *Identity and the gateway* below); tick the probe option to see
+the calls it refuses. The agents stay up afterwards. Behind the gateway, the Workbench tab is an unsigned
+client and is refused (HTTP 403); untick the gateway option, run again, and you can connect the Workbench tab
+to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or
+closing the UI) shuts them down.
 
 **From the command line:**
 
 ```powershell
 python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
-python -m workbench.scenario up                      # keep J2-J6 running (Ctrl+C) to explore them from the UI
+python -m workbench.scenario run --probe              # slice 4a: then make four calls that must be refused
+python -m workbench.scenario run --no-gateway         # slices 1-3 behaviour: no identities, direct ports
+python -m workbench.scenario up --no-gateway          # keep J2-J6 running (Ctrl+C) to explore them from the UI
 python -m workbench.scenario world                   # print the synthetic world as JSON
 ```
 
@@ -372,11 +377,57 @@ directory, next to the MCP traces.
 **Network:** a model-driven run contacts exactly one extra host, the model endpoint you configure. The
 scripted provider contacts none.
 
+### Identity and the gateway (slice 4a)
+
+Without slice 4a, any process that can reach an agent's port can call any of its tools, and the caller's
+name in `_meta` is only a claim. Kinney's "zero-trust side" asks for more: every call attributable to a
+known agent, and checked against what that agent is allowed to do. Slice 4a adds both, and it is on by
+default (`--no-gateway` turns it off).
+
+* **Identity** (`workbench/scenario/identity.py`). Each run generates a random key per participant (HOST,
+  J2-J6) and one for the gateway. Keys stay in memory; each agent process receives only its own key and the
+  gateway's, through its environment. Every MCP request is signed: an HMAC-SHA256 over the caller's name, a
+  timestamp, the HTTP method and path, the `Mcp-Method` and `Mcp-Name` headers and a SHA-256 of the body. A
+  different tool, target or argument breaks the signature; a timestamp older than 60 s is refused.
+* **The gateway** (`workbench/scenario/gateway.py`, port 8800). All agent traffic goes to
+  `http://127.0.0.1:8800/<ROLE>/mcp`. For each request the gateway verifies the signature, checks that
+  `Mcp-Method` and `Mcp-Name` match the JSON-RPC body (those headers let infrastructure filter without
+  parsing bodies, so a gateway must not trust them blindly), checks that `callerAgent` in `_meta` is the
+  signer, applies the access policy, and forwards the request unchanged with its own countersignature.
+  Agents refuse any request the gateway did not countersign, so the gateway cannot be bypassed.
+* **The access policy** (`workbench/scenario/acl.py`), default deny, owned by the operator:
+
+  | Caller | Target | Allowed tools |
+  |---|---|---|
+  | HOST | J2-J6 | all (`decide_engagement` only with a human approval record) |
+  | J2 | J6 | `list_links`, `get_link_status`, `list_cyber_events` |
+  | J3 | J2 / J4 / J5 | `all_source_assessment` / `check_route_sustainment` / `assess_plan_impact` |
+  | J4, J5 | J2 | `all_source_assessment` |
+  | anything else | | refused |
+
+* **Refusals** are plain HTTP 403 with a JSON reason (the gateway never builds JSON-RPC). Every decision is
+  logged to `GATEWAY/decisions.jsonl`; refused calls appear in the hop table and as dashed red rows in the
+  swimlanes. `run --probe` (or the Scenario tab's probe option) makes four calls that must fail:
+
+  ```
+     P1. J4 (signed) asks J2 to retask an asset: REFUSED (policy: J4 may not call J2.retask_asset)
+     P2. an unsigned caller asks J2 for its requirements: REFUSED (identity: unsigned request: no agent identity)
+     P3. J3 signs Mcp-Name all_source_assessment but the body calls retask_asset: REFUSED (header mismatch ...)
+     P4. HOST (signed) skips the gateway and calls J2's own port: REFUSED (refused by the agent ...)
+  ```
+
+Signatures are redacted from every trace, and keys are never written anywhere (the tests check both).
+**Teaching limits, on purpose:** shared-secret HMAC rather than certificates (everything runs on one
+machine, and it needs only the standard library); no replay cache within the 60 s window; and anyone who can
+read a process's environment can read its key. A real deployment would use mutual TLS or a key service.
+These are teaching controls in a synthetic exercise, not accredited security.
+
 ### Run directory
 
 Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
 each agent's log, `hops.txt`, `summary.json` (assessments, approvals, decision and who made it) and, for a
-model-driven run, `MODEL/transcript.jsonl`.
+model-driven run, `MODEL/transcript.jsonl`. With the gateway: `GATEWAY/decisions.jsonl` and `GATEWAY.log`;
+with `--probe`, the probes' own trace in `PROBE/`.
 
 Before you take this into a secure network, have your security officer review it. It is fictional and
 uses only public doctrine terms, but it does depict a notional staff workflow.
@@ -402,12 +453,12 @@ workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
-            llm.py  driver.py
+            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -455,9 +506,10 @@ format. Older VS Code builds in the enclave may only understand the second form.
 
 **Scenario slices.** Slice 1 (scripted agents and the command line), slice 2 (the Scenario tab with
 live swimlanes and the decision panel) and slice 3 (a model choosing the calls through the same host policy,
-with Anthropic and OpenAI-compatible adapters) are done. Slice 4: an identity per agent and a gateway
-that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
-human approvals and a tamper-evident trace.
+with Anthropic and OpenAI-compatible adapters) and slice 4a (an identity per agent and a default-deny gateway
+on `Mcp-Method`/`Mcp-Name`) are done. Slice 4b: human approvals signed by the host and verified by J3
+(Ed25519, from the `cryptography` package the SDK already installs), and a hash-chained trace with a
+`verify` command.
 
 **Week 3: an agent loop with a model toggle, for any server.** The scenario's slice 3 already contains the
 loop (`tools/list` → give the tools to a model → run each call with `tools/call` → return the results →

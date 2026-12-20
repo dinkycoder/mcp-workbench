@@ -153,12 +153,17 @@ Facts about this version:
 - Tests run the real SDKs against a local fake endpoint.
 - The model endpoint is the only additional network host.
 
-10. SLICE 4 (next)
-- An identity for each agent; every call is attributable to its sender.
+10. ZERO TRUST
+Slice 4a (part of the build):
+- An identity for each agent; every call is attributable to its sender. Per-run keys held in
+  memory; each agent process receives only its own; requests are signed (standard library HMAC).
 - A policy gateway in front of the agents, default deny:
   - authorizes each caller-target-tool combination;
   - reads Mcp-Method and Mcp-Name and rejects requests whose headers disagree with the body;
-  - forwards permitted traffic unchanged.
+  - forwards permitted traffic unchanged; refusals are HTTP 403 with a reason, and are logged.
+- Agents accept only gateway-forwarded requests, so the gateway cannot be bypassed.
+- A probe mode demonstrates refusals: policy, unsigned caller, header mismatch, bypass.
+Slice 4b (next):
 - Human approvals signed by the host and verified by the receiving agent.
 - A hash-chained trace with a verify command that reports the first altered, missing or
   reordered record.

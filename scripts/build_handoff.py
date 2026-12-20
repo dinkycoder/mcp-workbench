@@ -43,6 +43,7 @@ TEST_FILES = [
     "tests/test_scenario.py",
     "tests/fake_llm.py",
     "tests/test_llm.py",
+    "tests/test_gateway.py",
     "tests/test_ui.py",
 ]
 
@@ -77,6 +78,10 @@ APPENDIX_FILES = [
     "workbench/scenario/processes.py",
     "workbench/scenario/llm.py",
     "workbench/scenario/driver.py",
+    "workbench/scenario/identity.py",
+    "workbench/scenario/acl.py",
+    "workbench/scenario/gateway.py",
+    "workbench/scenario/probes.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
