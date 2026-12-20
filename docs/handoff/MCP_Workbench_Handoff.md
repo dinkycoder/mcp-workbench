@@ -532,6 +532,76 @@ confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 AP
 then a table of 22 agent-to-agent hops. Without `--decision` and with no keyboard input, the nomination
 stays PENDING and only 21 hops occur.
 
+### Next: slice 4 (not built yet; continue from here)
+
+Stages 1-8 rebuild what exists. Slice 4 is the next piece of work, written as two prompts to paste
+after Stage 8 passes. Build 4a first. Each one must keep all 77 existing tests passing and add its own.
+
+```text
+SLICE 4a - Per-agent identity and a policy gateway (zero trust between agents).
+Goal: every agent-to-agent call is made by a named agent and allowed or refused by one central
+policy point, which reads the MCP routing headers. Today any process that can reach a port can call
+any tool.
+Constraints (unchanged): mcp==2.4.0 only, no new runtime dependency (stdlib hmac/hashlib/secrets plus
+packages already in requirements.lock), the SDK builds every MCP message, bind 127.0.0.1, everything
+synthetic and marked. Check the SDK v2 API for setting HTTP headers on a client before writing code;
+never guess it.
+Build:
+1. Identity. At run start the host generates one random key per participant (HOST, J2-J6) with
+   secrets.token_bytes(32), holds them in memory and passes each agent only its own key through the
+   child process environment. Keys are never written to disk, logs, traces or summaries. Every
+   outgoing call carries X-Workbench-Agent: <role> and X-Workbench-Signature: HMAC-SHA256 over
+   role, Mcp-Method, Mcp-Name, correlation id and a timestamp (reject if older than 60 s).
+2. Gateway. New module workbench/scenario/gateway.py: a Starlette app on 127.0.0.1:8800 that proxies
+   /J2/mcp ... /J6/mcp to the agents (stream responses through unchanged; it must not build or rewrite
+   JSON-RPC). For each request it: verifies the signature; reads Mcp-Method and Mcp-Name; checks they
+   match the method and tool name in the request body (reject a mismatch: header spoofing); then checks
+   a policy table (caller, target, tool) -> allow. Refusals are plain HTTP 403 with a short JSON reason,
+   and are recorded. Agents accept calls only from the gateway (they keep binding to loopback; peers
+   are given gateway URLs instead of direct ports).
+3. Policy table, workbench/scenario/acl.py, owned by the host operator, default deny:
+     HOST -> J2: all tools;  HOST -> J3: all except decide_engagement unless a human approval is attached
+     J2 -> J6: list_links, get_link_status, list_cyber_events
+     J3 -> J2: all_source_assessment;  J3 -> J4: check_route_sustainment;  J3 -> J5: assess_plan_impact
+     J4 -> J2: all_source_assessment;  J5 -> J2: all_source_assessment
+     everything else: deny (e.g. J4 -> J2 retask_asset, J6 -> anything)
+4. Show it. hops gain status 403 and a reason; the Scenario tab draws denied hops in the error colour.
+   Add a CLI flag run --probe that, after the storyline, makes J4 try J2.retask_asset and shows the
+   refusal. The trace recorder must redact X-Workbench-Signature (it already redacts Authorization).
+Tests (add tests/test_gateway.py): the storyline still gives 22 allowed hops through the gateway; an
+unsigned call, a bad signature, an expired timestamp and an Mcp-Name that disagrees with the body are
+each refused with 403; J4 -> J2 retask_asset is refused by the policy; no key appears in any file
+under the run directory.
+Docs: README section "Identity and the gateway (slice 4a)"; update this hand-off's Stage 8 and
+Section 5 contracts (new port 8800, new headers).
+```
+
+```text
+SLICE 4b - Signed human approvals and a tamper-evident trace.
+Goal: an approval cannot be forged or altered after the fact, and any edit to a trace is detectable.
+Constraints: as 4a. Use the cryptography package already pinned in requirements.lock for Ed25519;
+add nothing new.
+Build:
+1. Signed approvals. At run start the host (operator console) generates an Ed25519 key pair in memory
+   and gives J3 only the public key. The humanApproval record in _meta (approver, decision,
+   decided_at, nomination_id, plus a hash of the evidence the person was shown) is signed with the
+   private key; J3.decide_engagement verifies the signature and that every field matches the
+   arguments, and refuses otherwise. The decision record in J3 and summary.json keeps the signature,
+   never the private key.
+2. Tamper-evident trace. Every TraceRecorder record gains prev_hash and hash: hash = SHA-256 of the
+   canonical JSON of the record (sorted keys, no whitespace) including prev_hash; the first record's
+   prev_hash is 64 zeros. Add `python -m workbench.trace verify <file.jsonl>` that recomputes the chain
+   and reports OK or the first seq that fails and why (edited, removed, reordered).
+3. Show it. The Scenario tab shows "trace verified" per participant after a run; the decision panel
+   shows that the approval was signed and by which key fingerprint.
+Tests: a valid signed approval is accepted; a changed decision, approver, nomination or evidence hash
+is refused; an unsigned approval is refused; verify passes on a fresh trace and fails at the right seq
+after editing one record, deleting one record or swapping two.
+Docs: README section "Signed approvals and tamper-evident traces (slice 4b)"; update this hand-off.
+Note for both slices: these are teaching controls in a synthetic exercise, not accredited security.
+Have your security officer review any use beyond that.
+```
+
 ---
 
 ## 5. Interface contracts
