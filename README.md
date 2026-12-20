@@ -25,7 +25,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 65 tests, about 15 seconds
+python -m pytest                                # 66 tests, about 20 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -232,6 +232,16 @@ human *in* the loop for irreversible actions and *on* the loop elsewhere. `workb
 in miniature, on MCP. Slice 1 runs with **no LLM**: each agent's reasoning is plain, scripted Python, so
 every message is reproducible and you can watch the protocol.
 
+**In the browser:** run `python -m workbench`, open the **Scenario** tab and press **Start scenario**. The page
+draws one swimlane per participant (HOST, J2-J6) and one arrow per `tools/call` as it happens, with the host's
+approval mode on each HOST call, beside the narrative. At the irreversible step the run stops and the
+**decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
+the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. The agents
+stay up afterwards, so you can switch to the Workbench tab, connect over HTTP to `http://127.0.0.1:8802/mcp`
+(J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or closing the UI) shuts them down.
+
+**From the command line:**
+
 ```powershell
 python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
@@ -321,7 +331,7 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
-  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py
+  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
@@ -372,8 +382,8 @@ format. Older VS Code builds in the enclave may only understand the second form.
 }
 ```
 
-**Scenario slices.** Slice 1 (above) is scripted. Slice 2: a Scenario tab in the UI with swimlanes per
-directorate, live hops and an Approve/Reject control. Slice 3: model-driven agents through the week-3
+**Scenario slices.** Slice 1 (scripted agents and the command line) and slice 2 (the Scenario tab with
+live swimlanes and the decision panel) are done. Slice 3: model-driven agents through the week-3
 adapter, choosing their own tools inside the same host policy. Slice 4: an identity per agent and a gateway
 that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
 human approvals and a tamper-evident trace.

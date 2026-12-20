@@ -71,6 +71,8 @@ APPENDIX_FILES = [
     "workbench/scenario/policy.py",
     "workbench/scenario/vignette.py",
     "workbench/scenario/hops.py",
+    "workbench/scenario/processes.py",
+    "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
     "workbench/ui/app.py",

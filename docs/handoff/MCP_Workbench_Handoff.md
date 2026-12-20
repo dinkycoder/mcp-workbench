@@ -35,7 +35,7 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **65 passed**.
+`python -m pytest` reports **66 passed**.
 
 ---
 
@@ -169,6 +169,8 @@ mcp-workbench/
       policy.py                  host approval policy (in / on the loop)
       vignette.py                scripted host storyline
       hops.py                    join agent traces into one chain
+      processes.py               start/stop the agent processes
+      runner.py                  background run + decision wait for the UI
       __main__.py                python -m workbench.scenario run|up|serve|world
     ui/
       __init__.py
@@ -453,7 +455,9 @@ J6 C4 and cyber) that call each other over Streamable HTTP, a scripted host stor
 in the loop for the irreversible step. No LLM. Everything synthetic and marked.
 Create exactly as in the appendix:
   workbench/scenario/__init__.py, world.py, fusion.py, agents.py, policy.py, vignette.py, hops.py,
-  __main__.py, and tests/test_scenario.py
+  processes.py, runner.py, __main__.py, and tests/test_scenario.py
+  (workbench/ui/app.py and static/ already contain the Scenario tab from Stage 6: the UI imports the
+  scenario package lazily, so until this stage its /api/scenario routes answer 501.)
 Requirements:
 - MARKING = "SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY" on every report and every tool result.
 - world.build_world(seed) is deterministic and returns a deep copy. Fictional theater (Blueland, Redland,
@@ -468,6 +472,8 @@ Requirements:
   "io.github.mcp-workbench/" prefix and read it from ctx.request_context.meta.
 - policy.mode_for(): host policy first; annotations only as fallback; unknown non-read-only tools
   need a human. J3.decide_engagement refuses without a matching humanApproval record in _meta.
+- runner.ScenarioRunner runs the storyline in the UI's task group, pauses at the human-in-the-loop step
+  until POST /api/scenario/decide, keeps the agents up afterwards, and stops them on Stop or UI exit.
 - NEVER real places, units, adversaries, systems or frequencies.
 ```
 
@@ -477,7 +483,7 @@ Verify:
 python -m workbench.scenario run --decision approve --approver "exercise operator"
 ```
 
-Then run `python -m pytest`: it ends with `65 passed in N.NNs`.
+Then run `python -m pytest`: it ends with `66 passed in N.NNs`.
 
 Expected scenario output (abridged): H-1 goes from `likely (p=0.74), moderate confidence` to `very likely (p=0.88), high
 confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 APPROVED by exercise operator`;
@@ -514,6 +520,10 @@ Binding to anything but loopback prints a multi-line `WARNING` to stderr (no aut
 | `GET /api/trace/export` | | JSON Lines download `mcp-trace.jsonl` |
 | `POST /api/server/start` | `{"port":8765}` | status + `url`; 409 if the port is busy |
 | `POST /api/server/stop` | `{}` | status |
+| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running}`; 501 if the scenario package is absent |
+| `POST /api/scenario/start` | `{"ports":{"J2":8802,...}}` (optional) | snapshot; 409 if a run is in progress or a port is busy |
+| `POST /api/scenario/decide` | `{"decision":"approve"\|"reject"\|"skip","approver":"..."}` | snapshot; 400 without an approver for approve/reject; 409 if nothing is pending |
+| `POST /api/scenario/stop` | `{}` | snapshot; stops the run and the agents |
 
 POSTs without `Content-Type: application/json` get 400. Requests with a foreign `Host` header get 400.
 
@@ -1113,18 +1123,21 @@ async def test_http_clients_share_one_process(http_server_url: str, recorder: Tr
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from mcp.types import TextContent, ToolAnnotations
 
+from tests.conftest import start_process, stop_process
 from workbench.client import connect
 from workbench.netutil import find_free_port
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
-from workbench.scenario.__main__ import agent_url, start_agents, stop_agents
+from workbench.scenario.processes import agent_url, start_agents, stop_agents
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -1301,6 +1314,58 @@ async def test_degraded_asset_cannot_be_retasked(agents: tuple[dict[str, str], P
         result = await client.call_tool("retask_asset", {"asset_id": "UAS-1", "nai_id": "NAI-05", "reason": "test"})
     assert result.is_error is True
     assert "DEGRADED" in " ".join(b.text for b in result.content if isinstance(b, TextContent))
+
+
+# --- the UI's Scenario tab (its JSON API) ------------------------------------------
+@pytest.fixture(scope="module")
+def ui_url() -> Iterator[str]:
+    port = find_free_port()
+    proc = start_process(["-m", "workbench", "--no-browser", "--port", str(port)], port)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        stop_process(proc)
+
+
+def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
+    """The Scenario tab's API: start J2-J6, pause for a human, record the decision, stop."""
+    ports = {role: find_free_port() for role in ROLES}
+    with httpx2.Client(base_url=ui_url, timeout=60) as http:
+        started = http.post("/api/scenario/start", json={"ports": ports})
+        assert started.status_code == 200, started.text
+        assert started.json()["marking"] == MARKING
+        # Only one run at a time.
+        assert http.post("/api/scenario/start", json={"ports": ports}).status_code == 409
+
+        def wait_for(status: str) -> dict:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                snap = http.get("/api/scenario").json()
+                if snap["status"] == status:
+                    return snap
+                assert snap["status"] != "failed", snap["error"]
+                time.sleep(0.2)
+            raise AssertionError(f"scenario never reached {status}")
+
+        waiting = wait_for("awaiting_decision")
+        assert waiting["pending"]["status"] == "PENDING_HUMAN_DECISION"
+        assert waiting["pending"]["evidence"]["confidence"] == "high"
+        # The irreversible step has not been called yet.
+        assert "decide_engagement" not in [h["tool"] for h in waiting["hops"]]
+        # A decision needs a named person.
+        assert http.post("/api/scenario/decide", json={"decision": "approve", "approver": ""}).status_code == 400
+
+        http.post("/api/scenario/decide", json={"decision": "reject", "approver": "Watch officer"})
+        done = wait_for("finished")
+        assert done["decision"] == {"decision": "reject", "approver": "Watch officer"}
+        assert done["summary"]["decision"]["status"] == "REJECTED"
+        hops = done["hops"]
+        assert len(hops) == 22
+        assert hops[-1]["tool"] == "decide_engagement" and hops[-1]["mode"] == "human_in_loop"
+        assert done["agents_running"] is True
+
+        stopped = http.post("/api/scenario/stop", json={}).json()
+        assert stopped["agents_running"] is False
 ```
 
 ### `tests/test_ui.py`
@@ -4084,7 +4149,7 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
         nom["decided_by"] = approver
         nom["decided_at"] = record.get("decided_at")
         return _product("J3", "engagement decision record", ctx, {
-            **nom, "effects": "None. Notional exercise: the decision is recorded and nothing else happens.",
+            **nom, "effects": "none (notional exercise: the decision is recorded and nothing else happens).",
         })
 
     return mcp
@@ -4171,8 +4236,9 @@ Approvals are enforced by the host (see ``policy.py``), never left to servers.
 
 from __future__ import annotations
 
+import inspect
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -4186,8 +4252,10 @@ from workbench.scenario.policy import mode_for
 from workbench.trace import TraceRecorder
 
 # A decider shows a nomination to a person and returns (decision, approver),
-# or None when no person is available, in which case nothing happens.
-Decider = Callable[[dict[str, Any]], tuple[str, str] | None]
+# or None when no person is available, in which case nothing happens. It may be
+# async (the web UI waits for a click) or plain (the command line uses input()).
+Choice = tuple[str, str] | None
+Decider = Callable[[dict[str, Any]], Choice | Awaitable[Choice]]
 Say = Callable[[str], None]
 
 
@@ -4223,6 +4291,10 @@ class Host:
         product = result.structured_content
         assert product["marking"] == MARKING, "every product must carry the synthetic marking"
         return dict(product["data"])
+
+    def mode_of(self, role: str, tool: str) -> str:
+        """The approval mode the host applies to ``role``'s ``tool``."""
+        return mode_for(tool, self._annotations.get(role, {}).get(tool))[0]
 
     def _gate(self, role: str, tool: str, arguments: dict[str, Any], mode: str, why: str, extra_meta: dict[str, Any] | None) -> None:
         """Apply the approval mode before the call goes out."""
@@ -4290,6 +4362,8 @@ async def run_vignette(host: Host) -> dict[str, Any]:
 
     say("7. Human IN the loop")
     choice = host.decider(nom)
+    if inspect.isawaitable(choice):
+        choice = await choice
     if choice is None:
         say("   No human decision available. Nomination stays PENDING; nothing happens (fail safe).")
         summary["decision"] = None
@@ -4302,7 +4376,7 @@ async def run_vignette(host: Host) -> dict[str, Any]:
                              {"nomination_id": nom["id"], "decision": decision, "approver": approver},
                              extra_meta={APPROVAL_KEY: record})
     summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
-    say(f"   {result['id']} {result['status']} by {result['decided_by']}. {result['effects']}")
+    say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
     return summary
 
 
@@ -4391,6 +4465,272 @@ def render_hops(hops: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 ```
 
+### `workbench/scenario/processes.py`
+
+```python
+"""Start and stop the directorate agent processes.
+
+Each agent is a separate operating-system process serving Streamable HTTP on
+its own port, as it would be in a real deployment. Used by the command line
+(``python -m workbench.scenario run|up``), the web UI and the tests.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from workbench import DEFAULT_MCP_PATH
+from workbench.netutil import port_is_open
+from workbench.scenario import DEFAULT_PORTS, ROLES
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def agent_url(host: str, port: int) -> str:
+    return f"http://{host}:{port}{DEFAULT_MCP_PATH}"
+
+
+def parse_ports(text: str | None) -> dict[str, int]:
+    """``J2=9102,J3=9103`` -> ports; unspecified roles keep their defaults."""
+    ports = dict(DEFAULT_PORTS)
+    if text:
+        for part in text.split(","):
+            role, _, port = part.partition("=")
+            ports[role.strip()] = int(port)
+    return ports
+
+
+class AgentStartError(RuntimeError):
+    """The directorate agents could not be started."""
+
+
+def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None) -> list[subprocess.Popen[bytes]]:
+    """Start one process per directorate and wait until all are listening."""
+    busy = [f"{r}:{p}" for r, p in ports.items() if port_is_open(host, p)]
+    if busy:
+        raise AgentStartError(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or choose other ports.")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
+    port_arg = ",".join(f"{r}={p}" for r, p in ports.items())
+    procs = []
+    for role in ROLES:
+        args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
+                "--ports", port_arg, "--seed", str(seed)]
+        if run_dir is None:
+            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            continue
+        args += ["--trace-dir", str(run_dir / role)]
+        # The child inherits its own handle; close ours at once so Windows can
+        # later delete or move the run directory.
+        with open(run_dir / f"{role}.log", "wb") as log:
+            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log))
+    deadline = time.monotonic() + 30
+    for role, proc in zip(ROLES, procs):
+        while not port_is_open(host, ports[role]):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                stop_agents(procs)
+                raise AgentStartError(f"{role} agent failed to start on port {ports[role]}; see its log.")
+            time.sleep(0.1)
+    return procs
+
+
+def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
+    for proc in procs:
+        proc.terminate()
+    for proc in procs:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+```
+
+### `workbench/scenario/runner.py`
+
+```python
+"""Run the scenario in the background for the web UI.
+
+The command line runs the scenario from start to finish and asks for the
+human decision with ``input()``. The web UI cannot block like that, so this
+runner:
+
+* starts the five directorate agents (in a worker thread, since that waits
+  on ports),
+* runs the scripted storyline as a background task,
+* pauses at the human-in-the-loop step until the browser sends a decision
+  (or the operator chooses to leave the nomination pending),
+* exposes a snapshot (status, narrative, live hops, the pending nomination)
+  that the browser polls.
+
+The agents stay up after the run finishes, so you can explore them from the
+Workbench tab (for example, J2 at http://127.0.0.1:8802/mcp still shows UAS-2
+on NAI-04). Stop or a new Start shuts them down.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import anyio
+import anyio.abc
+
+from workbench import DEFAULT_HOST
+from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
+from workbench.scenario.processes import AgentStartError, agent_url, start_agents, stop_agents
+from workbench.scenario.hops import collect_hops
+from workbench.scenario.policy import mode_for
+from workbench.scenario.vignette import Choice, Host, run_vignette
+
+# idle -> starting -> running -> awaiting_decision -> running -> finished
+#                                                  \-> failed / stopped
+STATUSES = ("idle", "starting", "running", "awaiting_decision", "finished", "failed", "stopped")
+
+
+class ScenarioRunner:
+    """One scenario run at a time, owned by the UI process."""
+
+    def __init__(self, trace_root: Path | None = None) -> None:
+        self.trace_root = trace_root or Path.cwd() / "traces" / "scenario"
+        self._procs: list[subprocess.Popen[bytes]] = []
+        self._scope: anyio.CancelScope | None = None
+        self._reset()
+
+    def _reset(self) -> None:
+        """Forget the previous run (its agents must already be stopped)."""
+        self.status = "idle"
+        self.error: str | None = None
+        self.events: list[dict[str, Any]] = []
+        self.summary: dict[str, Any] | None = None
+        self.pending: dict[str, Any] | None = None
+        self.decision: dict[str, Any] | None = None
+        self.run_dir: Path | None = None
+        self.urls: dict[str, str] = {}
+        self.host: Host | None = None
+        self._decided = anyio.Event()
+        self._choice: Choice = None
+
+    # -- browser-facing ----------------------------------------------------
+    def snapshot(self, since: int = 0) -> dict[str, Any]:
+        return {
+            "marking": MARKING,
+            "status": self.status,
+            "error": self.error,
+            "roles": {"HOST": "Operator console (this UI)", **ROLES},
+            "urls": self.urls,
+            "run_dir": str(self.run_dir) if self.run_dir else None,
+            "correlation_id": self.host.correlation_id if self.host else None,
+            "events": [e for e in self.events if e["seq"] > since],
+            "last_event": self.events[-1]["seq"] if self.events else 0,
+            "hops": self.hops(),
+            "pending": self.pending,
+            "decision": self.decision,
+            "summary": self.summary,
+            "agents_running": any(p.poll() is None for p in self._procs),
+        }
+
+    def hops(self) -> list[dict[str, Any]]:
+        if not (self.run_dir and self.host and self.run_dir.exists()):
+            return []
+        hops = collect_hops(self.run_dir, self.host.correlation_id, {u: r for r, u in self.urls.items()})
+        for hop in hops:
+            if hop["from"] == "HOST":
+                hop["mode"] = self.host.mode_of(hop["to"], hop["tool"])
+        return hops
+
+    async def start(self, task_group: anyio.abc.TaskGroup, ports: dict[str, int] | None = None,
+                    seed: int = DEFAULT_SEED, host: str = DEFAULT_HOST) -> None:
+        if self.status in ("starting", "running", "awaiting_decision"):
+            raise RuntimeError("A scenario run is already in progress. Stop it first.")
+        await self.stop(final_status="idle")
+        ports = {**DEFAULT_PORTS, **(ports or {})}
+        self._reset()
+        self.status = "starting"
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+        self.run_dir = self.trace_root / stamp
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.urls = {r: agent_url(host, p) for r, p in ports.items()}
+        self.say(f"Starting J2-J6 on ports {', '.join(str(ports[r]) for r in ROLES)}...")
+        try:
+            self._procs = await anyio.to_thread.run_sync(start_agents, host, ports, seed, self.run_dir)
+        except AgentStartError as exc:
+            self.status, self.error = "failed", str(exc)
+            self.say(f"Could not start the agents: {exc}")
+            raise RuntimeError(str(exc)) from exc
+        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide)
+        self.status = "running"
+        task_group.start_soon(self._run)
+
+    def decide(self, decision: str, approver: str) -> None:
+        """Called by the browser: approve, reject or skip (leave pending)."""
+        if self.status != "awaiting_decision":
+            raise RuntimeError("No nomination is waiting for a decision.")
+        if decision == "skip":
+            self._choice = None
+        elif decision in ("approve", "reject"):
+            if len(approver.strip()) < 2:
+                raise ValueError("Enter your name or role before deciding.")
+            self._choice = (decision, approver.strip())
+        else:
+            raise ValueError("decision must be approve, reject or skip")
+        self._decided.set()
+
+    async def stop(self, final_status: str = "stopped") -> None:
+        if self._scope is not None:
+            self._scope.cancel()
+            self._scope = None
+        if self._procs:
+            procs, self._procs = self._procs, []
+            await anyio.to_thread.run_sync(stop_agents, procs)
+            if self.status not in ("finished", "failed"):
+                self.status = final_status
+            self.pending = None
+
+    # -- internals ---------------------------------------------------------
+    def say(self, text: str) -> None:
+        self.events.append({"seq": len(self.events) + 1, "text": text})
+
+    async def _decide(self, nomination: dict[str, Any]) -> Choice:
+        self.pending = nomination
+        self.status = "awaiting_decision"
+        await self._decided.wait()
+        self.pending = None
+        self.status = "running"
+        choice = self._choice
+        self.decision = (
+            {"decision": choice[0], "approver": choice[1]} if choice else {"decision": "left pending", "approver": None}
+        )
+        return choice
+
+    async def _run(self) -> None:
+        assert self.host is not None
+        with anyio.CancelScope() as scope:
+            self._scope = scope
+            try:
+                self.summary = await run_vignette(self.host)
+                self.summary["approvals"] = self.host.approvals
+                self.status = "finished"
+                self.say("Run finished. The agents are still up: explore them from the Workbench tab, or press Stop.")
+            except Exception as exc:  # noqa: BLE001 - shown in the UI
+                self.status, self.error = "failed", f"{type(exc).__name__}: {exc}"
+                self.say(f"Run failed: {self.error}")
+        if scope.cancelled_caught and self.status not in ("finished", "failed"):
+            self.status = "stopped"
+            self.say("Run stopped.")
+
+
+def mode_label(mode: str) -> str:
+    return {"auto": "auto", "human_on_loop": "human on the loop", "human_in_loop": "human in the loop"}.get(mode, mode)
+
+
+__all__ = ["STATUSES", "ScenarioRunner", "mode_for", "mode_label"]
+```
+
 ### `workbench/scenario/__main__.py`
 
 ```python
@@ -4412,8 +4752,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -4422,69 +4760,13 @@ from pathlib import Path
 import anyio
 
 from workbench import DEFAULT_HOST, DEFAULT_MCP_PATH
-from workbench.netutil import port_is_open, warn_if_exposed
-from workbench.scenario import DEFAULT_PORTS, DEFAULT_SEED, MARKING, ROLES
+from workbench.netutil import warn_if_exposed
+from workbench.scenario import DEFAULT_SEED, MARKING, ROLES
 from workbench.scenario.hops import collect_hops, render_hops
+from workbench.scenario.processes import AgentStartError, agent_url, parse_ports, start_agents, stop_agents
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
 from workbench.scenario.world import build_world
 from workbench.trace import TraceRecorder
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-
-def agent_url(host: str, port: int) -> str:
-    return f"http://{host}:{port}{DEFAULT_MCP_PATH}"
-
-
-def parse_ports(text: str | None) -> dict[str, int]:
-    """``J2=9102,J3=9103`` -> ports; unspecified roles keep their defaults."""
-    ports = dict(DEFAULT_PORTS)
-    if text:
-        for part in text.split(","):
-            role, _, port = part.partition("=")
-            ports[role.strip()] = int(port)
-    return ports
-
-
-def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None) -> list[subprocess.Popen[bytes]]:
-    """Start one process per directorate and wait until all are listening."""
-    busy = [f"{r}:{p}" for r, p in ports.items() if port_is_open(host, p)]
-    if busy:
-        raise SystemExit(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or pass --ports.")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(PROJECT_ROOT)}
-    port_arg = ",".join(f"{r}={p}" for r, p in ports.items())
-    procs = []
-    for role in ROLES:
-        args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
-                "--ports", port_arg, "--seed", str(seed)]
-        if run_dir is None:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-            continue
-        args += ["--trace-dir", str(run_dir / role)]
-        # The child inherits its own handle; close ours at once so Windows can
-        # later delete or move the run directory.
-        with open(run_dir / f"{role}.log", "wb") as log:
-            procs.append(subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=log))
-    deadline = time.monotonic() + 30
-    for role, proc in zip(ROLES, procs):
-        while not port_is_open(host, ports[role]):
-            if proc.poll() is not None or time.monotonic() > deadline:
-                stop_agents(procs)
-                raise SystemExit(f"{role} agent failed to start on port {ports[role]}; see its log.")
-            time.sleep(0.1)
-    return procs
-
-
-def stop_agents(procs: list[subprocess.Popen[bytes]]) -> None:
-    for proc in procs:
-        proc.terminate()
-    for proc in procs:
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-
 
 def cmd_serve(args: argparse.Namespace) -> None:
     from workbench.scenario.agents import build_agent
@@ -4585,7 +4867,10 @@ def main(argv: list[str] | None = None) -> None:
     world.set_defaults(func=lambda a: print(json.dumps(build_world(a.seed), indent=2)))
 
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except AgentStartError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":
@@ -4621,6 +4906,10 @@ HTTP API (JSON in, JSON out; all served from 127.0.0.1 by default)::
     GET  /api/trace/export      the ring buffer as a .jsonl download
     POST /api/server/start      {"port": 8765}  start a local Streamable HTTP server
     POST /api/server/stop
+    GET  /api/scenario?since=N  synthetic J2-J6 scenario: status, narrative, live hops, pending decision
+    POST /api/scenario/start    {"ports": {"J2": 8802, ...}}  (optional) start the agents and the storyline
+    POST /api/scenario/decide   {"decision": "approve"|"reject"|"skip", "approver": "..."}
+    POST /api/scenario/stop     stop the run and the agents
 
 No assets are loaded from the network: the page, CSS and JS are served from
 ``workbench/ui/static``.
@@ -4724,8 +5013,18 @@ class WorkbenchState:
         self.recorder = recorder
         self.connection: LiveConnection | None = None
         self.local_server = LocalServer()
+        self._scenario: Any = None  # ScenarioRunner, created on first use
         self.task_group: anyio.abc.TaskGroup | None = None
         self.lock = anyio.Lock()  # one connect/disconnect at a time
+
+    def scenario(self) -> Any:
+        """The scenario runner. Imported lazily: the core workbench does not
+        depend on the scenario package (it is built later, in its own stage)."""
+        if self._scenario is None:
+            from workbench.scenario.runner import ScenarioRunner
+
+            self._scenario = ScenarioRunner()
+        return self._scenario
 
     def status(self) -> dict[str, Any]:
         conn = self.connection
@@ -4780,6 +5079,8 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
             finally:
                 await state.disconnect()
                 state.local_server.stop()
+                if state._scenario is not None:
+                    await state._scenario.stop()
                 tg.cancel_scope.cancel()
 
     async def index(request: Request) -> Response:
@@ -4891,6 +5192,71 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
         state.local_server.stop()
         return JSONResponse(state.status())
 
+    def _runner() -> Any:
+        try:
+            return state.scenario()
+        except ImportError:
+            return None
+
+    no_scenario = "The scenario package (workbench.scenario) is not installed."
+
+    async def scenario_state(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            since = int(request.query_params.get("since", "0"))
+        except ValueError:
+            since = 0
+        return JSONResponse(runner.snapshot(since))
+
+    async def scenario_start(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        from workbench.scenario import ROLES
+
+        try:
+            body = await _json_body(request)
+            raw = body.get("ports") or {}
+            if not isinstance(raw, dict) or not set(raw) <= set(ROLES):
+                raise ValueError(f"ports must map {', '.join(ROLES)} to port numbers")
+            ports = {role: int(port) for role, port in raw.items()}
+            if not all(1 <= p <= 65535 for p in ports.values()):
+                raise ValueError("ports must be between 1 and 65535")
+        except (ValueError, TypeError) as exc:
+            return _error(str(exc))
+        assert state.task_group is not None
+        try:
+            await runner.start(state.task_group, ports)
+        except RuntimeError as exc:
+            return _error(str(exc), 409)
+        return JSONResponse(runner.snapshot())
+
+    async def scenario_decide(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            body = await _json_body(request)
+            runner.decide(str(body.get("decision", "")), str(body.get("approver", "")))
+        except ValueError as exc:
+            return _error(str(exc))
+        except RuntimeError as exc:
+            return _error(str(exc), 409)
+        return JSONResponse(runner.snapshot())
+
+    async def scenario_stop(request: Request) -> Response:
+        runner = _runner()
+        if runner is None:
+            return _error(no_scenario, 501)
+        try:
+            await _json_body(request)
+        except ValueError as exc:
+            return _error(str(exc))
+        await runner.stop()
+        return JSONResponse(runner.snapshot())
+
     routes = [
         Route("/", index),
         Route("/api/status", status),
@@ -4903,6 +5269,10 @@ def build_app(recorder: TraceRecorder | None = None, *, allowed_hosts: list[str]
         Route("/api/trace/export", trace_export),
         Route("/api/server/start", server_start, methods=["POST"]),
         Route("/api/server/stop", server_stop, methods=["POST"]),
+        Route("/api/scenario", scenario_state),
+        Route("/api/scenario/start", scenario_start, methods=["POST"]),
+        Route("/api/scenario/decide", scenario_decide, methods=["POST"]),
+        Route("/api/scenario/stop", scenario_stop, methods=["POST"]),
         Mount("/static", app=StaticFiles(directory=STATIC_DIR), name="static"),
     ]
     middleware = []
@@ -4956,10 +5326,14 @@ def main(argv: list[str] | None = None) -> None:
   <header class="topbar">
     <h1>MCP Workbench</h1>
     <p class="tagline">Watch the Model Context Protocol on the wire.</p>
+    <div role="tablist" aria-label="Views" class="tabs">
+      <button type="button" role="tab" id="tab-workbench" aria-controls="panel-workbench" aria-selected="true">Workbench</button>
+      <button type="button" role="tab" id="tab-scenario" aria-controls="panel-scenario" aria-selected="false" tabindex="-1">Scenario <span id="tab-alert" class="badge error" hidden>decision</span></button>
+    </div>
     <div id="status" class="status" role="status" aria-live="polite">Not connected</div>
   </header>
 
-  <main class="layout">
+  <main class="layout" id="panel-workbench" role="tabpanel" aria-labelledby="tab-workbench">
     <section class="column" aria-label="Client">
       <!-- 1. Connection: choose a transport, then Connect. -->
       <section class="panel" aria-labelledby="conn-h">
@@ -5039,6 +5413,63 @@ def main(argv: list[str] | None = None) -> None:
     </section>
   </main>
 
+  <!-- Scenario: synthetic J2-J6 directorate agents talking to each other over MCP. -->
+  <main id="panel-scenario" class="scenario" role="tabpanel" aria-labelledby="tab-scenario" hidden>
+    <div class="marking" role="note">SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY</div>
+
+    <section class="panel" aria-labelledby="scn-h">
+      <h2 id="scn-h">Directorate agents talking over MCP</h2>
+      <p class="hint">
+        J2 intelligence, J3 operations and fires, J4 contested logistics, J5 plans and J6 C4 and cyber each run
+        as their own MCP server on Streamable HTTP and call each other as MCP clients. The agents are scripted
+        (no LLM), and the theater, units and mission names are fictional. This page is the operator console (HOST):
+        it applies the approval policy and stops for you at the irreversible step.
+      </p>
+      <div class="row">
+        <button id="scn-start" type="button">Start scenario</button>
+        <button id="scn-stop" type="button" class="secondary" disabled>Stop agents</button>
+        <span id="scn-status" class="status" role="status" aria-live="polite">Idle</span>
+      </div>
+      <p id="scn-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <section id="scn-decision" class="panel decision" aria-labelledby="scn-decision-h" hidden>
+      <h2 id="scn-decision-h" tabindex="-1">Human in the loop: your decision is required</h2>
+      <div id="scn-nomination"></div>
+      <label for="scn-approver">Your name or role (recorded with the decision)</label>
+      <input id="scn-approver" type="text" autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button id="scn-approve" type="button">Approve</button>
+        <button id="scn-reject" type="button">Reject</button>
+        <button id="scn-skip" type="button" class="secondary">Leave pending</button>
+      </div>
+      <p class="hint">Only the decision and your name are recorded; no effects are simulated. Leave pending: nothing happens.</p>
+      <p id="scn-decision-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <div class="scenario-grid">
+      <section class="panel" aria-labelledby="lanes-h">
+        <h2 id="lanes-h">Agent-to-agent hops</h2>
+        <p class="legend">
+          One row per <code>tools/call</code>, oldest first: the arrow runs from the caller's lane to the agent it called.
+          Rows from HOST show the host's approval policy: <span class="badge mode-on">human on the loop</span>
+          <span class="badge mode-in">human in the loop</span>; unmarked HOST calls run automatically (read-only).
+        </p>
+        <div id="lanes" class="lanes">
+          <div class="lane-head" aria-hidden="true"></div>
+        </div>
+        <p id="lanes-empty" class="hint">No hops yet. Start the scenario.</p>
+      </section>
+      <section class="panel" aria-labelledby="story-h">
+        <h2 id="story-h">Narrative</h2>
+        <ol id="scn-events" class="events"></ol>
+        <p id="scn-run" class="hint"></p>
+      </section>
+    </div>
+
+    <div class="marking" role="note">SYNTHETIC // UNCLASSIFIED // EXERCISE ONLY</div>
+  </main>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
@@ -5067,6 +5498,8 @@ def main(argv: list[str] | None = None) -> None:
   background: var(--bg);
 }
 * { box-sizing: border-box; }
+/* Component display rules must never defeat the hidden attribute. */
+[hidden] { display: none !important; }
 body { margin: 0; }
 code, pre, kbd, textarea, input[type="url"] { font-family: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace; }
 code { background: var(--code-bg); padding: 0 .25em; border-radius: 3px; }
@@ -5138,6 +5571,58 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .trace-body h4 { margin: .4rem 0 .2rem; font-size: .8rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
 .headers { font-family: ui-monospace, Consolas, monospace; font-size: .8rem; background: var(--code-bg); padding: .5rem; border-radius: 5px; margin: 0; overflow-x: auto; }
 .headers .mcp { color: var(--out); font-weight: 700; }
+
+/* ---------- tabs ---------- */
+.tabs { display: flex; gap: .25rem; }
+.tabs [role="tab"] { background: #fff; color: var(--accent); padding: .3rem .8rem; }
+.tabs [role="tab"][aria-selected="true"] { background: var(--accent); color: var(--accent-text); }
+
+/* ---------- scenario ---------- */
+.scenario { padding: 1rem; display: flex; flex-direction: column; gap: 1rem; }
+/* Marking banner: green is the conventional colour for UNCLASSIFIED. */
+.marking { background: #007a33; color: #fff; text-align: center; font-weight: 700; letter-spacing: .04em; padding: .3rem; border-radius: 4px; font-size: .9rem; }
+.scenario-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); gap: 1rem; align-items: start; }
+@media (max-width: 1100px) { .scenario-grid { grid-template-columns: 1fr; } }
+.status.wait { background: #fff4d6; color: #7a5200; }
+
+.decision { border: 2px solid #b26a00; }
+.decision h2 { color: #7a5200; }
+.decision h3 { margin: .8rem 0 .3rem; }
+.decision ul { margin: .2rem 0; padding-left: 1.2rem; }
+.decision table { border-collapse: collapse; font-size: .88rem; margin: .3rem 0; }
+.decision th, .decision td { border: 1px solid var(--border); padding: .2rem .5rem; text-align: left; }
+.decision td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.decision input[type="text"] { width: min(100%, 24rem); padding: .45rem .5rem; border: 1px solid var(--border); border-radius: 5px; font: inherit; }
+.assessment { font-size: 1.05rem; font-weight: 600; }
+
+/* Swimlanes: column 1 is the hop number, then one lane per participant. */
+.lanes { --lanes: 6; display: flex; flex-direction: column; font-size: .85rem; }
+.lane-head, .hop { display: grid; grid-template-columns: 2.4rem repeat(var(--lanes), minmax(0, 1fr)); align-items: center; }
+.lane-head { position: sticky; top: 0; background: var(--panel); border-bottom: 2px solid var(--border); font-weight: 700; z-index: 1; }
+.lane-head span { text-align: center; padding: .3rem 0; }
+.hop { min-height: 2rem; border-bottom: 1px solid #eef0f4; }
+.hop .num { grid-row: 1; grid-column: 1; color: var(--muted); font-variant-numeric: tabular-nums; }
+.hop .lane { grid-row: 1; height: 100%; border-left: 1px dashed #dde1e8; }
+.hop .bar { grid-row: 1; margin: .2rem .3rem; padding: .15rem .4rem; border-radius: 4px; background: #e8eefb; border: 1px solid #b9c8ec; display: flex; align-items: center; gap: .35rem; min-width: 0; z-index: 0; }
+.hop .bar .label { font-family: ui-monospace, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.hop .bar .arrow { font-weight: 700; }
+.hop .bar .arrow { order: 2; margin-left: auto; }
+.hop .bar.rev .arrow { margin-left: 0; order: -1; }
+.hop.from-HOST .bar { background: #eef0f4; border-color: #c9ced8; }
+.hop.from-J2 .bar { background: #e8eefb; border-color: #b9c8ec; }
+.hop.from-J3 .bar { background: #fbeee4; border-color: #ecc8ad; }
+.hop.from-J4 .bar { background: #eaf6ee; border-color: #b6dcc3; }
+.hop.from-J5 .bar { background: #f3ecfa; border-color: #d4c1ea; }
+.hop.error .bar { background: #fbe6e4; border-color: var(--err); }
+.hop.fresh .bar { outline: 2px solid var(--focus); }
+.badge.mode-on { background: #fff4d6; color: #7a5200; }
+.badge.mode-in { background: #fbe6e4; color: var(--err); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.events { list-style: none; margin: 0; padding-left: 0; font-size: .88rem; max-height: 32rem; overflow-y: auto; }
+.events li { margin: .15rem 0; white-space: pre-wrap; }
+.events li { padding-left: 1.2rem; }
+.events li.step { font-weight: 700; margin-top: .5rem; padding-left: 0; }
 ```
 
 ### `workbench/ui/static/app.js`
@@ -5452,9 +5937,220 @@ $("expand-all").addEventListener("click", () => {
   $("expand-all").textContent = open ? "Collapse all" : "Expand all";
 });
 
+// ---------- tabs ----------
+const tabs = [$("tab-workbench"), $("tab-scenario")];
+
+function selectTab(tab) {
+  for (const t of tabs) {
+    const selected = t === tab;
+    t.setAttribute("aria-selected", String(selected));
+    t.tabIndex = selected ? 0 : -1;
+    $(t.getAttribute("aria-controls")).hidden = !selected;
+  }
+  tab.focus();
+  if (tab.id === "tab-scenario") pollScenario();
+}
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    event.preventDefault();
+    const next = tabs[(tabs.indexOf(tab) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    selectTab(next);
+  });
+}
+
+// ---------- scenario ----------
+// The Python host runs the storyline; this page polls /api/scenario and shows
+// the narrative, the agent-to-agent hops and, at the end, the decision panel.
+const LANES = ["HOST", "J2", "J3", "J4", "J5", "J6"];
+const scn = { lastEvent: 0, hopCount: 0, status: "idle", pendingId: null, timer: null };
+const ACTIVE = new Set(["starting", "running", "awaiting_decision"]);
+const STATUS_TEXT = {
+  idle: "Idle", starting: "Starting agents...", running: "Running",
+  awaiting_decision: "Waiting for your decision", finished: "Finished", failed: "Failed", stopped: "Stopped",
+};
+
+function setScnMessage(text, isError = false) {
+  $("scn-message").textContent = text;
+  $("scn-message").className = "message" + (isError ? " error" : "");
+}
+
+function buildLaneHead(roles) {
+  const head = document.querySelector("#lanes .lane-head");
+  if (head.childElementCount) return;
+  head.append(el("span", "", "#"));
+  for (const lane of LANES) {
+    const cell = el("span", "", lane);
+    cell.title = roles[lane] || lane;
+    head.append(cell);
+  }
+}
+
+function hopRow(hop, n, fresh) {
+  const from = LANES.indexOf(hop.from);
+  const to = LANES.indexOf(hop.to);
+  const row = el("div", `hop from-${hop.from}` + (hop.is_error ? " error" : "") + (fresh ? " fresh" : ""));
+  row.setAttribute("role", "listitem");
+  row.append(el("span", "num", String(n)));
+  LANES.forEach((_, i) => {
+    const lane = el("span", "lane");
+    lane.style.gridColumn = String(i + 2);
+    lane.setAttribute("aria-hidden", "true");
+    row.append(lane);
+  });
+  const args = Object.entries(hop.arguments || {})
+    .filter(([k]) => k !== "reason" && k !== "rationale")
+    .map(([k, v]) => `${k}=${v}`).join(", ");
+  const bar = el("span", "bar" + (to < from ? " rev" : ""));
+  bar.style.gridColumn = `${Math.min(from, to) + 2} / ${Math.max(from, to) + 3}`;
+  bar.append(el("span", "sr-only", `Hop ${n}: ${hop.from} calls ${hop.to}: `));
+  bar.append(el("span", "arrow", to < from ? "←" : "→"));
+  bar.append(el("span", "label", `${hop.tool}(${args})`));
+  if (hop.mode === "human_on_loop") bar.append(el("span", "badge mode-on", "human on the loop"));
+  if (hop.mode === "human_in_loop") bar.append(el("span", "badge mode-in", "human in the loop"));
+  if (hop.is_error) bar.append(el("span", "badge error", "tool error"));
+  bar.title = `${hop.from} → ${hop.to}  ${hop.tool}(${args})  Mcp-Name: ${hop.mcp_name_header || "-"}`;
+  row.append(bar);
+  return row;
+}
+
+function renderHops(hops) {
+  if (hops.length === scn.hopCount) return;
+  const lanes = $("lanes");
+  lanes.setAttribute("role", "list");
+  lanes.querySelectorAll(".hop").forEach((r) => r.remove());
+  hops.forEach((hop, i) => lanes.append(hopRow(hop, i + 1, i >= scn.hopCount && scn.hopCount > 0)));
+  scn.hopCount = hops.length;
+  $("lanes-empty").hidden = hops.length > 0;
+}
+
+function renderEvents(events) {
+  const list = $("scn-events");
+  for (const event of events) {
+    list.append(el("li", /^\d+\. /.test(event.text) ? "step" : "", event.text.trim()));
+  }
+  if (events.length) list.scrollTop = list.scrollHeight;
+}
+
+function listBlock(title, items) {
+  const wrap = el("div");
+  wrap.append(el("h3", "", title));
+  const ul = el("ul");
+  for (const item of items) ul.append(el("li", "", item));
+  wrap.append(ul);
+  return wrap;
+}
+
+function renderNomination(nom) {
+  const ev = nom.evidence;
+  const box = $("scn-nomination");
+  box.replaceChildren();
+  box.append(el("p", "", `Nomination ${nom.id} at ${nom.nai}. ${nom.rationale}`));
+  box.append(el("p", "assessment", `J2 assessment: ${ev.likelihood} (p=${ev.probability}), ${ev.confidence} confidence`));
+  box.append(listBlock("Why this confidence", ev.drivers));
+  box.append(listBlock("What would change it", ev.would_change));
+  box.append(el("h3", "", "Evidence counted"));
+  const table = el("table");
+  const head = el("tr");
+  for (const h of ["Report", "Discipline", "Rating", "Age (h)", "Weight"]) head.append(el("th", "", h));
+  table.append(head);
+  for (const r of ev.reports) {
+    const tr = el("tr");
+    tr.append(el("td", "", r.id), el("td", "", r.discipline), el("td", "", r.rating),
+      el("td", "num", String(r.age_hours)), el("td", "num", String(r.weight)));
+    table.append(tr);
+  }
+  box.append(table);
+  if (ev.set_aside.length) box.append(listBlock("Set aside", ev.set_aside.map((s) => `${s.report_id}: ${s.reason}`)));
+}
+
+function renderScenario(data) {
+  buildLaneHead(data.roles || {});
+  scn.status = data.status;
+  const pill = $("scn-status");
+  pill.textContent = STATUS_TEXT[data.status] || data.status;
+  pill.className = "status" + (data.status === "finished" ? " ok" : data.status === "failed" ? " bad"
+    : data.status === "awaiting_decision" ? " wait" : "");
+  $("scn-start").disabled = ACTIVE.has(data.status);
+  $("scn-stop").disabled = !data.agents_running && !ACTIVE.has(data.status);
+  if (data.error) setScnMessage(data.error, true);
+  renderEvents(data.events || []);
+  if (data.events && data.events.length) scn.lastEvent = data.last_event;
+  renderHops(data.hops || []);
+
+  const waiting = data.status === "awaiting_decision" && data.pending;
+  $("scn-decision").hidden = !waiting;
+  $("tab-alert").hidden = !waiting;
+  if (waiting && scn.pendingId !== data.pending.id) {
+    scn.pendingId = data.pending.id;
+    renderNomination(data.pending);
+    $("scn-decision-message").textContent = "";
+    document.title = "Decision required - MCP Workbench";
+    $("scn-decision-h").focus();
+  }
+  if (!waiting) {
+    scn.pendingId = null;
+    document.title = "MCP Workbench";
+  }
+  const run = [];
+  if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
+  if (data.run_dir) run.push(`traces in ${data.run_dir}`);
+  if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
+  $("scn-run").textContent = run.join("; ");
+}
+
+async function pollScenario() {
+  clearTimeout(scn.timer);
+  try {
+    renderScenario(await api(`/api/scenario?since=${scn.lastEvent}`));
+  } catch (e) { /* UI restarting */ }
+  const visible = !$("panel-scenario").hidden;
+  scn.timer = setTimeout(pollScenario, ACTIVE.has(scn.status) || visible ? 500 : 3000);
+}
+
+$("scn-start").addEventListener("click", async () => {
+  $("scn-start").disabled = true;
+  setScnMessage("Starting the five agents (a few seconds)...");
+  $("scn-events").replaceChildren();
+  scn.lastEvent = 0;
+  scn.hopCount = 0;
+  $("lanes").querySelectorAll(".hop").forEach((r) => r.remove());
+  try {
+    renderScenario(await api("/api/scenario/start", {}));
+    setScnMessage("");
+  } catch (e) {
+    setScnMessage(e.message, true);
+    $("scn-start").disabled = false;
+  }
+  pollScenario();
+});
+
+$("scn-stop").addEventListener("click", async () => {
+  renderScenario(await api("/api/scenario/stop", {}));
+  setScnMessage("Agents stopped.");
+});
+
+async function decide(decision) {
+  const approver = $("scn-approver").value;
+  try {
+    renderScenario(await api("/api/scenario/decide", { decision, approver }));
+    $("scn-start").focus();
+  } catch (e) {
+    $("scn-decision-message").textContent = e.message;
+    $("scn-decision-message").className = "message error";
+    if (decision !== "skip") $("scn-approver").focus();
+  }
+}
+$("scn-approve").addEventListener("click", () => decide("approve"));
+$("scn-reject").addEventListener("click", () => decide("reject"));
+$("scn-skip").addEventListener("click", () => decide("skip"));
+
 refreshStatus();
 pollTrace();
 setInterval(refreshStatus, 5000);
+pollScenario();
 ```
 
 ### `scripts/smoke_inmemory.py`
@@ -5575,6 +6271,8 @@ APPENDIX_FILES = [
     "workbench/scenario/policy.py",
     "workbench/scenario/vignette.py",
     "workbench/scenario/hops.py",
+    "workbench/scenario/processes.py",
+    "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
     "workbench/ui/app.py",
@@ -5973,7 +6671,7 @@ python -m pip install -r requirements.lock      # runtime (exact pins)
 python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 
-python -m pytest                                # 65 tests, about 15 seconds
+python -m pytest                                # 66 tests, about 20 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -6180,6 +6878,16 @@ human *in* the loop for irreversible actions and *on* the loop elsewhere. `workb
 in miniature, on MCP. Slice 1 runs with **no LLM**: each agent's reasoning is plain, scripted Python, so
 every message is reproducible and you can watch the protocol.
 
+**In the browser:** run `python -m workbench`, open the **Scenario** tab and press **Start scenario**. The page
+draws one swimlane per participant (HOST, J2-J6) and one arrow per `tools/call` as it happens, with the host's
+approval mode on each HOST call, beside the narrative. At the irreversible step the run stops and the
+**decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
+the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. The agents
+stay up afterwards, so you can switch to the Workbench tab, connect over HTTP to `http://127.0.0.1:8802/mcp`
+(J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or closing the UI) shuts them down.
+
+**From the command line:**
+
 ```powershell
 python -m workbench.scenario run                     # start J2-J6, run the storyline, ask you to decide, stop them
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
@@ -6269,7 +6977,7 @@ At run time the only network traffic is to the MCP endpoint you configure; the U
 workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
-  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py
+  scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
   client/   __main__.py  connection.py
   trace/    recorder.py  transport.py
   ui/       app.py  static/{index.html, style.css, app.js}
@@ -6320,8 +7028,8 @@ format. Older VS Code builds in the enclave may only understand the second form.
 }
 ```
 
-**Scenario slices.** Slice 1 (above) is scripted. Slice 2: a Scenario tab in the UI with swimlanes per
-directorate, live hops and an Approve/Reject control. Slice 3: model-driven agents through the week-3
+**Scenario slices.** Slice 1 (scripted agents and the command line) and slice 2 (the Scenario tab with
+live swimlanes and the decision panel) are done. Slice 3: model-driven agents through the week-3
 adapter, choosing their own tools inside the same host policy. Slice 4: an identity per agent and a gateway
 that uses `Mcp-Method`/`Mcp-Name` to enforce which agent may call which tool (zero trust), plus signed
 human approvals and a tamper-evident trace.
