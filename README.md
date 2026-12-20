@@ -26,7 +26,7 @@ python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 python -m pip install -r requirements-llm.lock  # optional: model-driven scenario runs (slice 3)
 
-python -m pytest                                # 82 tests, about 45 seconds
+python -m pytest                                # 100 tests, about 50 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -240,9 +240,11 @@ approval mode on each HOST call, beside the narrative. At the irreversible step 
 **decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
 the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. By default
 the agents run behind the policy gateway (see *Identity and the gateway* below); tick the probe option to see
-the calls it refuses. The agents stay up afterwards. Behind the gateway, the Workbench tab is an unsigned
-client and is refused (HTTP 403); untick the gateway option, run again, and you can connect the Workbench tab
-to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or
+the calls it refuses. After the run, **Integrity checks** shows that your decision was signed and verified,
+and whether each participant's trace still verifies (slice 4b). The agents stay up afterwards. Behind the
+gateway, the Workbench tab is an unsigned client and is refused (HTTP 403); untick the gateway option, run
+again, and you can connect the Workbench tab to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that
+UAS-2 is now on NAI-04. **Stop agents** (or
 closing the UI) shuts them down.
 
 **From the command line:**
@@ -252,6 +254,7 @@ python -m workbench.scenario run                     # start J2-J6, run the stor
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
 python -m workbench.scenario run --probe              # slice 4a: then make four calls that must be refused
 python -m workbench.scenario run --no-gateway         # slices 1-3 behaviour: no identities, direct ports
+python -m workbench.trace verify traces\scenario\<run>   # slice 4b: check every trace file's hash chain
 python -m workbench.scenario up --no-gateway          # keep J2-J6 running (Ctrl+C) to explore them from the UI
 python -m workbench.scenario world                   # print the synthetic world as JSON
 ```
@@ -422,10 +425,66 @@ machine, and it needs only the standard library); no replay cache within the 60 
 read a process's environment can read its key. A real deployment would use mutual TLS or a key service.
 These are teaching controls in a synthetic exercise, not accredited security.
 
+### Signed approvals and tamper-evident traces (slice 4b)
+
+Slice 4a proves *which agent* sent a request. Two gaps remain: the human approval record that J3 requires is
+just JSON that any caller could write, and a trace file can be edited after the fact without anyone noticing.
+Slice 4b closes both, using Ed25519 and SHA-256 from the `cryptography` package that the MCP SDK already
+installs (no new dependency). It is always on, with or without the gateway.
+
+* **Signed human approvals** (`workbench/scenario/approval.py`). At run start the host (the operator console)
+  generates an Ed25519 key pair in memory. J3 receives only the public key, in its environment. When a person
+  decides, the host signs the `humanApproval` record in `_meta`:
+
+  ```json
+  {"approver": "Watch officer", "decision": "approve", "decided_at": "2026-12-20T17:05:00+00:00",
+   "nomination_id": "N-1", "evidence_sha256": "1fc61fef...", "algorithm": "Ed25519",
+   "key_fingerprint": "ed25519:4dca4b8a5af26220", "signature": "zYluvoa0..."}
+  ```
+
+  `evidence_sha256` is a hash of the evidence the person was shown (canonical JSON of the nomination's
+  `evidence`). `decide_engagement` in J3 verifies the signature with the public key, checks that
+  `nomination_id`, `decision` and `approver` equal the call's arguments, and recomputes the evidence hash from
+  the nomination it holds. Any difference is a refusal with the reason: no record, an unsigned record, another
+  key, an altered record, a call that differs from what was signed, or different evidence. J3 can check an
+  approval but never make one, and a model cannot make one either (the private key is not in any tool or
+  prompt). The decision record in J3 and `summary.json` keep the signature, the key fingerprint and the
+  evidence hash; the private key is never written anywhere (the tests check this). With `up`, nobody holds the
+  private key, so `decide_engagement` cannot be called by hand.
+* **Hash-chained traces** (`workbench/trace/chain.py`). Every record that `TraceRecorder` writes, and every
+  line of `GATEWAY/decisions.jsonl` and `MODEL/transcript.jsonl`, gains two fields: `prev_hash` (the previous
+  record's `hash`; 64 zeros for the first) and `hash` (SHA-256 of the record's canonical JSON: sorted keys, no
+  whitespace, every field except `hash`). Each hash covers the one before it, so changing, deleting or
+  reordering any record breaks the chain from that point.
+
+  ```powershell
+  python -m workbench.trace verify traces\scenario\20261220T232537Z
+  ```
+  ```
+  OK      traces\scenario\20261220T232537Z\GATEWAY\decisions.jsonl  OK (76 records)
+  OK      traces\scenario\20261220T232537Z\HOST\20261220T232538_453958Z.jsonl  OK (56 records)
+  FAILED  traces\scenario\20261220T232537Z\J2\20261220T232538_027589Z.jsonl  FAILED at seq 5: edited. The record's content no longer matches its hash.
+  6 of 7 file(s) verified.
+  ```
+
+  Arguments are files or directories. The command reports the first seq that fails and why: **edited** (the
+  content does not match its hash, or the record was re-hashed and the next one still links to the original),
+  **removed** (a seq is missing) or **reordered** (a seq appears out of place). Exit status 0 means every file
+  verified. `run` and the Scenario tab run the same check per participant at the end of each run and store
+  it in `summary.json` as `trace_verification`.
+
+**Teaching limits, on purpose:** the key stands for the operator console, not for a named person (that needs a
+smart card or similar), and it is only as safe as the host process. A hash chain detects edits by someone who
+does not recompute it; anyone who can rewrite the whole file can recompute every hash, and cutting records off
+the end leaves a shorter chain that still verifies. Real systems sign the latest hash or copy it to a place
+the writer cannot change. These are teaching controls in a synthetic exercise, not accredited security; have
+your security officer review any use beyond that.
+
 ### Run directory
 
 Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
-each agent's log, `hops.txt`, `summary.json` (assessments, approvals, decision and who made it) and, for a
+each agent's log, `hops.txt`, `summary.json` (assessments, approvals, the decision with its signature and who
+made it, and each participant's trace check) and, for a
 model-driven run, `MODEL/transcript.jsonl`. With the gateway: `GATEWAY/decisions.jsonl` and `GATEWAY.log`;
 with `--probe`, the probes' own trace in `PROBE/`.
 
@@ -438,7 +497,7 @@ uses only public doctrine terms, but it does depict a notional staff workflow.
 
 | | Packages | Why |
 |---|---|---|
-| Runtime | `mcp==2.4.0` and its 27 transitive pins in `requirements.lock` | The SDK already brings Starlette, Uvicorn, httpx2, anyio and pydantic, which the UI and trace reuse. **No other runtime dependency was added.** |
+| Runtime | `mcp==2.4.0` and its 27 transitive pins in `requirements.lock` | The SDK already brings Starlette, Uvicorn, httpx2, anyio, pydantic and `cryptography`, which the UI, trace and slice 4b's Ed25519 signatures reuse. **No other runtime dependency was added.** |
 | Dev only | `pytest`, `python-docx`, `fpdf2` (+ pins in `requirements-dev.lock`) | Tests and the hand-off document build. `colorama` is pulled in by pytest on Windows only. |
 | Optional: model-driven runs | `anthropic==2.23.0`, `openai==3.74.1` (+ `jiter`, `sniffio`, `docstring_parser` in `requirements-llm.lock`; extras `.[anthropic]`, `.[openai]`, `.[llm]`) | Only for `--driver model` with a real model. The official SDKs handle authentication, retries, timeouts and response types for each API; hand-writing those HTTP calls would be more code to review and get wrong. Both reuse the `httpx2`, `anyio` and `pydantic` that `mcp` already installs, so they add five packages. Install only the one your enterprise endpoint speaks. Everything else, including the scripted provider and the tests that need no SDK, works without them. |
 
@@ -453,12 +512,13 @@ workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
-            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py
+            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py  approval.py
   client/   __main__.py  connection.py
-  trace/    recorder.py  transport.py
+  trace/    __main__.py  recorder.py  transport.py  chain.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py
+            test_approval_trace.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -507,9 +567,8 @@ format. Older VS Code builds in the enclave may only understand the second form.
 **Scenario slices.** Slice 1 (scripted agents and the command line), slice 2 (the Scenario tab with
 live swimlanes and the decision panel) and slice 3 (a model choosing the calls through the same host policy,
 with Anthropic and OpenAI-compatible adapters) and slice 4a (an identity per agent and a default-deny gateway
-on `Mcp-Method`/`Mcp-Name`) are done. Slice 4b: human approvals signed by the host and verified by J3
-(Ed25519, from the `cryptography` package the SDK already installs), and a hash-chained trace with a
-`verify` command.
+on `Mcp-Method`/`Mcp-Name`) and slice 4b (human approvals signed by the host and verified by J3, and
+hash-chained traces with a `verify` command) are done.
 
 **Week 3: an agent loop with a model toggle, for any server.** The scenario's slice 3 already contains the
 loop (`tools/list` → give the tools to a model → run each call with `tools/call` → return the results →

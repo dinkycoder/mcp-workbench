@@ -163,16 +163,19 @@ Slice 4a (part of the build):
   - forwards permitted traffic unchanged; refusals are HTTP 403 with a reason, and are logged.
 - Agents accept only gateway-forwarded requests, so the gateway cannot be bypassed.
 - A probe mode demonstrates refusals: policy, unsigned caller, header mismatch, bypass.
-Slice 4b (next):
-- Human approvals signed by the host and verified by the receiving agent.
-- A hash-chained trace with a verify command that reports the first altered, missing or
-  reordered record.
-- No new dependencies; use cryptography from the existing lock file.
+Slice 4b (part of the build):
+- Human approvals signed by the host (Ed25519, key pair in memory) and verified by the receiving
+  agent, which holds only the public key. The signature covers the approver, the decision, the time,
+  the nomination and a hash of the evidence the person was shown; any mismatch is a refusal.
+- A hash-chained trace (prev_hash, hash on every record) with a verify command that reports the
+  first altered, missing or reordered record. Each run checks every participant's trace.
+- No new dependencies; cryptography comes from the existing lock file.
 
 11. QUALITY AND PROCESS
 - Teaching-grade code: type hints, docstrings, and comments that explain MCP concepts.
 - Tests run offline and cover the server, both transports, the trace recorder, the UI API,
-  fusion, the approval policy and the agents end to end.
+  fusion, the approval policy, the agents end to end, the gateway, signed approvals and the
+  trace hash chain.
 - On Windows, parent processes close their handles on child processes' log files.
 - .venv, caches and traces are excluded from git. Run the tests and check git status before each
   commit.

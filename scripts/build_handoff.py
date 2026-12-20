@@ -44,6 +44,7 @@ TEST_FILES = [
     "tests/fake_llm.py",
     "tests/test_llm.py",
     "tests/test_gateway.py",
+    "tests/test_approval_trace.py",
     "tests/test_ui.py",
 ]
 
@@ -66,7 +67,9 @@ APPENDIX_FILES = [
     "workbench/client/__main__.py",
     "workbench/client/connection.py",
     "workbench/trace/__init__.py",
+    "workbench/trace/__main__.py",
     "workbench/trace/recorder.py",
+    "workbench/trace/chain.py",
     "workbench/trace/transport.py",
     "workbench/scenario/__init__.py",
     "workbench/scenario/world.py",
@@ -82,6 +85,7 @@ APPENDIX_FILES = [
     "workbench/scenario/acl.py",
     "workbench/scenario/gateway.py",
     "workbench/scenario/probes.py",
+    "workbench/scenario/approval.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",

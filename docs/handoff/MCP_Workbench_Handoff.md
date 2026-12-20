@@ -35,7 +35,7 @@ Reply "Ready for stage 1" when you have read this.
 How to use the stages: paste the master prompt, then Stage 1. When its verification passes, paste
 Stage 2, and so on. Paste the appendix entry for each file the stage names (or the whole appendix if
 your context window allows). Section 7's tests are the acceptance contract: the build is done when
-`python -m pytest` reports **82 passed** (or 79 passed and 3 skipped if the optional model SDKs in
+`python -m pytest` reports **100 passed** (or 97 passed and 3 skipped if the optional model SDKs in
 `requirements-llm.lock` are not installed).
 
 ---
@@ -174,7 +174,9 @@ mcp-workbench/
       connection.py              connect(), LiveConnection
     trace/
       __init__.py
+      __main__.py                python -m workbench.trace verify (slice 4b)
       recorder.py                TraceRecorder: ring buffer + JSONL
+      chain.py                   prev_hash/hash chain and its verifier (slice 4b)
       transport.py               wiretap, httpx2 hooks, traced_stdio/traced_http
     scenario/
       __init__.py                MARKING, roles, ports, _meta keys
@@ -191,6 +193,7 @@ mcp-workbench/
       acl.py                     default-deny access policy (caller, target, tool)
       gateway.py                 policy gateway on port 8800
       probes.py                  four calls the gateway or agents must refuse
+      approval.py                Ed25519-signed human approvals (slice 4b)
       runner.py                  background run + decision wait for the UI
       __main__.py                python -m workbench.scenario run|up|serve|world
     ui/
@@ -216,6 +219,7 @@ mcp-workbench/
     fake_llm.py                  local stand-in for a model endpoint (tests only)
     test_llm.py
     test_gateway.py
+    test_approval_trace.py
     test_ui.py
   traces/                        created at run time, gitignored
 ```
@@ -336,13 +340,19 @@ Optional: `python -m workbench.server --transport http` prints
 STAGE 4 - Protocol tracing.
 Goal: record every MCP message in both directions without modifying the SDK.
 Create exactly as in the appendix:
-  workbench/trace/__init__.py, workbench/trace/recorder.py, workbench/trace/transport.py
+  workbench/trace/__init__.py, workbench/trace/recorder.py, workbench/trace/chain.py,
+  workbench/trace/__main__.py, workbench/trace/transport.py
 Requirements:
 - recorder.TraceRecorder(capacity=2000, trace_dir=Path.cwd()/"traces"): thread-safe deque ring buffer,
   appends each record as one JSON line to traces/<UTC timestamp>.jsonl (trace_dir=None disables the file),
   record(...) builds the record schema in Section 5.4, snapshot(since), clear(), export_jsonl(),
   add_listener(fn), last_seq. classify(): request / notification / response / error.
   A response inherits method and protocol_version from the request with the same id.
+- chain.py (tamper evidence): every record gains prev_hash (64 zeros for the first) and hash = SHA-256
+  of the record's canonical JSON (sorted keys, no whitespace, every field except hash). verify_lines()
+  reports the first seq that fails and why: edited, removed or reordered. ChainedLog is an append-only
+  chained JSONL file for writers other than TraceRecorder. "python -m workbench.trace verify PATH..."
+  checks files or directories; exit 0 when all verify.
 - transport.wiretap(inner, recorder, transport_name, record_outgoing=True, http_correlator=None):
   async context manager that enters the SDK transport, creates two zero-capacity anyio memory streams,
   runs two pump tasks (client->server and server->client) that record and forward SessionMessage objects,
@@ -480,9 +490,9 @@ or chosen by a model through the same approval gate, and a human in the loop for
 step. Everything synthetic and marked.
 Create exactly as in the appendix:
   workbench/scenario/__init__.py, world.py, fusion.py, agents.py, policy.py, vignette.py, hops.py,
-  processes.py, llm.py, driver.py, identity.py, acl.py, gateway.py, probes.py, runner.py, __main__.py,
-  requirements-llm.lock, and tests/test_scenario.py, tests/fake_llm.py, tests/test_llm.py,
-  tests/test_gateway.py
+  processes.py, llm.py, driver.py, identity.py, acl.py, gateway.py, probes.py, approval.py, runner.py,
+  __main__.py, requirements-llm.lock, and tests/test_scenario.py, tests/fake_llm.py, tests/test_llm.py,
+  tests/test_gateway.py, tests/test_approval_trace.py
   (workbench/ui/app.py and static/ already contain the Scenario tab from Stage 6: the UI imports the
   scenario package lazily, so until this stage its /api/scenario routes answer 501.)
 Requirements:
@@ -517,6 +527,16 @@ Requirements:
   unchanged with a countersignature and streams the reply back. Agents (RequireGateway middleware around
   MCPServer.streamable_http_app) refuse anything not countersigned. Refusals are HTTP 403 + JSON reason,
   logged to GATEWAY/decisions.jsonl and merged into the hops. Keys never written; signatures redacted.
+- Signed approvals and tamper-evident traces (slice 4b, always on): launch() generates an Ed25519 key
+  pair (cryptography package, already installed by mcp) in memory and gives J3 only the public key
+  (WORKBENCH_APPROVAL_PUBLIC_KEY). The host signs the humanApproval record (approver, decision,
+  decided_at, nomination_id, evidence_sha256 = SHA-256 of the canonical JSON of the evidence shown).
+  J3.decide_engagement verifies the signature, the key fingerprint, every field against the arguments
+  and the evidence hash against the nomination it holds; it refuses otherwise. J3's decision record and
+  summary.json keep algorithm, key_fingerprint, signature and evidence_sha256, never the private key.
+  GATEWAY/decisions.jsonl and MODEL/transcript.jsonl are hash-chained like traces. At the end of a run,
+  chain.verify_tree(run_dir) gives a per-participant result, stored as summary["trace_verification"]
+  and shown in the Scenario tab's Integrity checks panel.
 - runner.ScenarioRunner runs the storyline (driver "scripted" or "model") in the UI's task group, pauses at the human-in-the-loop step
   until POST /api/scenario/decide, keeps the agents up afterwards, and stops them on Stop or UI exit.
 - NEVER real places, units, adversaries, systems or frequencies.
@@ -547,9 +567,17 @@ python -m workbench.scenario run --probe --decision approve --approver "exercise
 
 It ends with four `REFUSED` probe lines (policy, unsigned, header mismatch, gateway bypass) and a hop table
 of 22 calls plus 2 marked `[refused by the gateway: ...]`. With `--no-gateway` the original 22 hops run on
-the agents' own ports.
+the agents' own ports. Every run now ends with a trace check: one `verified, N records in 1 file(s)` line
+per participant (GATEWAY, HOST, J2-J5, PROBE; J6 makes no outgoing calls), and step 7 prints
+`Approval signed with the operator console's key ed25519:<16 hex>` before `N-1 APPROVED ... J3 verified the
+signature`. Check a run directory again at any time (change one character in a J2 trace line first to see
+`FAILED at seq N: edited`):
 
-Then run `python -m pytest`: it ends with `82 passed in N.NNs` (79 passed, 3 skipped without the optional
+```powershell
+python -m workbench.trace verify traces\scenario\<run directory>
+```
+
+Then run `python -m pytest`: it ends with `100 passed in N.NNs` (97 passed, 3 skipped without the optional
 model SDKs).
 
 Expected scenario output (abridged): H-1 goes from `likely (p=0.74), moderate confidence` to `very likely (p=0.88), high
@@ -557,37 +585,12 @@ confidence`; J4 reports convoy risk HIGH on BLUE-2; J5 reports DP-2 met; `N-1 AP
 then a table of 22 agent-to-agent hops. Without `--decision` and with no keyboard input, the nomination
 stays PENDING and only 21 hops occur.
 
-### Next: slice 4b (not built yet; continue from here)
+### Next
 
-Stages 1-8 rebuild what exists, including slice 4a (identity and the gateway). Slice 4b is the next piece
-of work: paste this prompt after Stage 8 passes. It must keep all existing tests passing and add its own.
-
-```text
-SLICE 4b - Signed human approvals and a tamper-evident trace.
-Goal: an approval cannot be forged or altered after the fact, and any edit to a trace is detectable.
-Constraints: mcp==2.4.0 only, no new runtime dependency, the SDK builds every MCP message, bind
-127.0.0.1, everything synthetic and marked, no keys written anywhere. Use the cryptography package already pinned in requirements.lock for Ed25519;
-add nothing new.
-Build:
-1. Signed approvals. At run start the host (operator console) generates an Ed25519 key pair in memory
-   and gives J3 only the public key. The humanApproval record in _meta (approver, decision,
-   decided_at, nomination_id, plus a hash of the evidence the person was shown) is signed with the
-   private key; J3.decide_engagement verifies the signature and that every field matches the
-   arguments, and refuses otherwise. The decision record in J3 and summary.json keeps the signature,
-   never the private key.
-2. Tamper-evident trace. Every TraceRecorder record gains prev_hash and hash: hash = SHA-256 of the
-   canonical JSON of the record (sorted keys, no whitespace) including prev_hash; the first record's
-   prev_hash is 64 zeros. Add `python -m workbench.trace verify <file.jsonl>` that recomputes the chain
-   and reports OK or the first seq that fails and why (edited, removed, reordered).
-3. Show it. The Scenario tab shows "trace verified" per participant after a run; the decision panel
-   shows that the approval was signed and by which key fingerprint.
-Tests: a valid signed approval is accepted; a changed decision, approver, nomination or evidence hash
-is refused; an unsigned approval is refused; verify passes on a fresh trace and fails at the right seq
-after editing one record, deleting one record or swapping two.
-Docs: README section "Signed approvals and tamper-evident traces (slice 4b)"; update this hand-off.
-Note for both slices: these are teaching controls in a synthetic exercise, not accredited security.
-Have your security officer review any use beyond that.
-```
+Stages 1-8 rebuild everything built so far, including slices 4a (identity and the gateway) and 4b (signed
+approvals and tamper-evident traces). The next work is the README roadmap, starting with Week 2 (VS Code as
+a second client). These are teaching controls in a synthetic exercise, not accredited security. Have your
+security officer review any use beyond that.
 
 ---
 
@@ -600,6 +603,7 @@ Have your security officer review any use beyond that.
 | `python -m workbench.server` | `--transport stdio\|http`, `--host`, `--port`, `--path` | `stdio`, `127.0.0.1`, `8765`, `/mcp` |
 | `python -m workbench.client` | `--transport stdio\|http`, `--url`, `--trace`, `--no-trace-file`; subcommands `info`, `tools`, `call NAME [JSON] [--term T]` | `stdio`, `http://127.0.0.1:8765/mcp` |
 | `python -m workbench` | `--host`, `--port`, `--no-browser` | `127.0.0.1`, `8700` |
+| `python -m workbench.trace` | `verify PATH...` (files or directories of `.jsonl`) | exit 0 when every file verifies, 1 otherwise |
 | `python -m workbench.scenario` | subcommands `run` (`--decision approve\|reject`, `--approver`, `--trace-root`; model runs: `--driver scripted\|model`, `--provider scripted\|anthropic\|openai`, `--model`, `--base-url`, `--api-key-env NAME`, `--effort`, `--no-fallbacks`, `--max-turns`; zero trust: `--probe`, `--gateway-port`, `--no-gateway`), `up` (`--gateway-port`, `--no-gateway`), `gateway --port [--trace-dir]` (used by run/up), `serve --role J2..J6 [--trace-dir]`, `world`; all take `--host`, `--ports J2=N,...`, `--seed` | `127.0.0.1`; J2-J6 on `8802`-`8806` at `/mcp`; gateway `8800` at `/<ROLE>/mcp`; seed `7` |
 
 Binding to anything but loopback prints a multi-line `WARNING` to stderr (no authentication in week 1).
@@ -619,7 +623,7 @@ Binding to anything but loopback prints a multi-line `WARNING` to stderr (no aut
 | `GET /api/trace/export` | | JSON Lines download `mcp-trace.jsonl` |
 | `POST /api/server/start` | `{"port":8765}` | status + `url`; 409 if the port is busy |
 | `POST /api/server/stop` | `{}` | status |
-| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running, driver, model, gateway}` (`gateway` = port or null; hops carry `refused` and `reason`) (`model` = the WORKBENCH_LLM_* settings, names only, or `{ok:false,error}`); 501 if the scenario package is absent |
+| `GET /api/scenario?since=N` | | `{marking, status, error, roles, urls, run_dir, correlation_id, events (seq > N), last_event, hops, pending, decision, summary, agents_running, driver, model, gateway, approval_key}` (`gateway` = port or null; `approval_key` = the Ed25519 key fingerprint, never the key; `summary` carries `decision.approval` and `trace_verification`; hops carry `refused` and `reason`) (`model` = the WORKBENCH_LLM_* settings, names only, or `{ok:false,error}`); 501 if the scenario package is absent |
 | `POST /api/scenario/start` | `{"ports":{"J2":8802,...}, "driver":"scripted"\|"model", "gateway":true, "probe":false}` (all optional) | snapshot; 400 for a bad driver, flag or model setting; 409 if a run is in progress or a port is busy |
 | `POST /api/scenario/decide` | `{"decision":"approve"\|"reject"\|"skip","approver":"..."}` | snapshot; 400 without an approver for approve/reject; 409 if nothing is pending |
 | `POST /api/scenario/stop` | `{}` | snapshot; stops the run and the agents |
@@ -676,6 +680,8 @@ One JSON object per message (in the ring buffer, the export, and each line of `t
 | `payload` | object or null | the full JSON-RPC message, camelCase as on the wire |
 | `http` | object or null | null on stdio; else `{method, url, status, request_headers, response_headers, mcp_headers}` |
 | `note` | string (optional) | explanation for `http-ack` and `transport-error` records |
+| `prev_hash` | string | slice 4b: the previous record's `hash`; 64 zeros for the first record |
+| `hash` | string | slice 4b: SHA-256 (hex) of this record's canonical JSON (sorted keys, no whitespace), all fields except `hash` |
 
 `mcp_headers` holds `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` (when present) and any `Mcp-Param-*`.
 Outgoing HTTP records have `status: null` and `response_headers: null`; the matching response record has both.
@@ -802,7 +808,7 @@ from pathlib import Path
 
 import pytest
 
-from workbench.netutil import find_free_port, port_is_open
+from workbench.netutil import find_free_port, find_free_ports, port_is_open
 from workbench.trace import TraceRecorder
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -856,15 +862,27 @@ def http_server_url() -> Iterator[str]:
 
 
 @pytest.fixture
-def agents(tmp_path: Path) -> Iterator[tuple[dict[str, str], Path]]:
-    """The five synthetic directorate agents on free ports, with a run directory."""
+def approval_key():  # noqa: ANN201 - ApprovalKey; imported lazily like the scenario package
+    """The host's Ed25519 approval key (slice 4b). ``agents`` gives J3 its public half."""
+    from workbench.scenario.approval import ApprovalKey
+
+    return ApprovalKey.generate()
+
+
+@pytest.fixture
+def agents(tmp_path: Path, approval_key) -> Iterator[tuple[dict[str, str], Path]]:  # noqa: ANN001
+    """The five synthetic directorate agents on free ports, with a run directory.
+
+    J3 trusts ``approval_key``: pass it to ``Host(..., approval_key=...)`` to
+    get a decision accepted.
+    """
     from workbench.scenario import ROLES
     from workbench.scenario.processes import agent_url, start_agents, stop_agents
 
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    procs = start_agents("127.0.0.1", ports, 7, run_dir)
+    procs = start_agents("127.0.0.1", ports, 7, run_dir, approval_public_key=approval_key.public_b64)
     try:
         yield {r: agent_url("127.0.0.1", p) for r, p in ports.items()}, run_dir
     finally:
@@ -1251,8 +1269,9 @@ from mcp.types import TextContent, ToolAnnotations
 
 from tests.conftest import start_process, stop_process
 from workbench.client import connect
-from workbench.netutil import find_free_port
+from workbench.netutil import find_free_port, find_free_ports
 from workbench.scenario import CORRELATION_KEY, MARKING, ROLES
+from workbench.scenario.approval import evidence_hash
 from workbench.scenario.fusion import fuse, weigh_report
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.policy import mode_for
@@ -1362,7 +1381,7 @@ def test_policy_is_owned_by_the_host() -> None:
 
 # --- agents end to end over Streamable HTTP ----------------------------------------
 @pytest.mark.anyio
-async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path]) -> None:
+async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, str], Path], approval_key) -> None:  # noqa: ANN001
     urls, run_dir = agents
     shown: list[dict[str, Any]] = []
 
@@ -1370,14 +1389,19 @@ async def test_scenario_end_to_end_with_human_approval(agents: tuple[dict[str, s
         shown.append(nomination)
         return "approve", "test operator"
 
-    host = Host(urls, run_dir / "HOST", lambda _line: None, decider)
+    host = Host(urls, run_dir / "HOST", lambda _line: None, decider, approval_key=approval_key)
     summary = await run_vignette(host)
 
     assert summary["assessment_before"]["likelihood"] == "likely"
     assert summary["assessment_before"]["confidence"] == "moderate"
     assert summary["assessment_after"]["likelihood"] == "very likely"
     assert summary["assessment_after"]["confidence"] == "high"
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["decided_by"] == "test operator"
+    # Slice 4b: the decision record keeps the signature J3 verified, and which key made it.
+    approval = summary["decision"]["approval"]
+    assert approval["verified_by"] == "J3" and approval["key_fingerprint"] == approval_key.fingerprint
+    assert approval["evidence_sha256"] == evidence_hash(shown[0]["evidence"])
     # The person saw the evidence, including what was set aside, before deciding.
     assert shown[0]["evidence"]["confidence"] == "high"
     assert shown[0]["evidence"]["set_aside"]
@@ -1432,7 +1456,7 @@ def ui_url() -> Iterator[str]:
 
 def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
     """The Scenario tab's API: start J2-J6, pause for a human, record the decision, stop."""
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     with httpx2.Client(base_url=ui_url, timeout=60) as http:
         started = http.post("/api/scenario/start", json={"ports": ports})
         assert started.status_code == 200, started.text
@@ -1452,6 +1476,7 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
         waiting = wait_for("awaiting_decision")
         assert waiting["pending"]["status"] == "PENDING_HUMAN_DECISION"
+        assert waiting["approval_key"].startswith("ed25519:")  # slice 4b: the fingerprint, never the key
         assert waiting["pending"]["evidence"]["confidence"] == "high"
         # The irreversible step has not been called yet.
         assert "decide_engagement" not in [h["tool"] for h in waiting["hops"]]
@@ -1462,6 +1487,10 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
         done = wait_for("finished")
         assert done["decision"] == {"decision": "reject", "approver": "Watch officer"}
         assert done["summary"]["decision"]["status"] == "REJECTED"
+        # Slice 4b: the rejection was signed with the run's key and J3 verified it; every trace verifies.
+        assert done["summary"]["decision"]["approval"]["key_fingerprint"] == waiting["approval_key"]
+        checks = done["summary"]["trace_verification"]
+        assert {"HOST", "J2", "J3", "GATEWAY"} <= set(checks) and all(c["ok"] for c in checks.values())
         hops = done["hops"]
         assert len(hops) == 22
         assert hops[-1]["tool"] == "decide_engagement" and hops[-1]["mode"] == "human_in_loop"
@@ -1473,7 +1502,7 @@ def test_ui_scenario_run_with_human_decision(ui_url: str) -> None:
 
 def test_ui_scenario_model_driver(ui_url: str) -> None:
     """Slice 3 from the UI: the model driver (scripted provider) stops at the same human gate."""
-    ports = {role: find_free_port() for role in ROLES}
+    ports = dict(zip(ROLES, find_free_ports(len(ROLES))))
     with httpx2.Client(base_url=ui_url, timeout=60) as http:
         assert http.post("/api/scenario/start", json={"driver": "oracle"}).status_code == 400
         snap = http.get("/api/scenario").json()
@@ -1597,6 +1626,7 @@ from workbench.scenario.driver import SEPARATOR, run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import FALLBACK_BETA, LLMConfig, LLMConfigError, ScriptedSession
 from workbench.scenario.vignette import Host
+from workbench.trace.chain import verify_tree
 
 FAKE_KEY = "test-key-not-a-real-secret"
 
@@ -1633,14 +1663,16 @@ def test_config_describe_never_contains_the_key(monkeypatch: pytest.MonkeyPatch)
 
 # --- the model loop with the scripted provider --------------------------------
 @pytest.mark.anyio
-async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, str], Path]) -> None:
+async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, str], Path], approval_key) -> None:  # noqa: ANN001
     urls, run_dir = agents
-    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"))
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"),
+                approval_key=approval_key)
     summary = await run_model_vignette(host, LLMConfig(), run_dir / "MODEL" / "transcript.jsonl")
 
     assert summary["driver"] == "model"
     assert summary["nomination"] == "N-1"
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["approval"]["key_fingerprint"] == approval_key.fingerprint
     assert "very likely" in summary["brief"]
     assert [a["mode"] for a in host.approvals] == ["human_on_loop", "human_on_loop", "human_in_loop"]
     # The same agent-to-agent traffic as the scripted storyline.
@@ -1651,6 +1683,7 @@ async def test_scripted_model_run_matches_the_storyline(agents: tuple[dict[str, 
     assert lines[0]["kind"] == "start"
     assert f"J3{SEPARATOR}decide_engagement" in lines[0]["withheld"]
     assert f"J3{SEPARATOR}decide_engagement" not in lines[0]["tools"]
+    assert verify_tree(run_dir)["MODEL"]["ok"]  # the transcript is hash-chained too
 
 
 @pytest.mark.anyio
@@ -1804,6 +1837,8 @@ def test_tool_schemas_offered_to_models_hide_the_mcp_context(agents: tuple[dict[
 
 from __future__ import annotations
 
+import base64
+
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -1811,10 +1846,11 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from workbench.netutil import find_free_port
+from workbench.netutil import find_free_ports
 from workbench.scenario import ROLES
 from workbench.scenario.acl import check
 from workbench.scenario.agents import APPROVAL_KEY
+from workbench.trace.chain import verify_tree
 from workbench.scenario.driver import run_model_vignette
 from workbench.scenario.hops import collect_hops
 from workbench.scenario.identity import (
@@ -1874,7 +1910,8 @@ def test_access_policy_is_default_deny() -> None:
 def gated(tmp_path: Path) -> Iterator[tuple[Launch, Path]]:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    running = launch("127.0.0.1", {r: find_free_port() for r in ROLES}, 7, run_dir, find_free_port())
+    *agent_ports, gateway_port = find_free_ports(len(ROLES) + 1)
+    running = launch("127.0.0.1", dict(zip(ROLES, agent_ports)), 7, run_dir, gateway_port)
     try:
         yield running, run_dir
     finally:
@@ -1885,9 +1922,10 @@ def gated(tmp_path: Path) -> Iterator[tuple[Launch, Path]]:
 async def test_storyline_runs_through_the_gateway(gated: tuple[Launch, Path]) -> None:
     running, run_dir = gated
     host = Host(running.urls, run_dir / "HOST", lambda _l: None, lambda _n: ("approve", "test operator"),
-                signer=running.host_signer)
+                signer=running.host_signer, approval_key=running.approval_key)
     summary = await run_vignette(host)
-    assert summary["decision"] == {"status": "APPROVED", "decided_by": "test operator"}
+    assert summary["decision"]["status"] == "APPROVED"
+    assert summary["decision"]["approval"]["key_fingerprint"] == running.approval_key.fingerprint
 
     hops = collect_hops(run_dir, summary["correlation_id"], {u: r for r, u in running.urls.items()})
     assert len(hops) == 22 and not any(h["refused"] for h in hops)
@@ -1909,6 +1947,12 @@ async def test_storyline_runs_through_the_gateway(gated: tuple[Launch, Path]) ->
     # No key and no signature is written anywhere in the run directory.
     text = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in run_dir.rglob("*") if p.is_file())
     assert not any(key.hex() in text for key in running.keys.values())
+    private = running.approval_key.private.private_bytes_raw()
+    assert private.hex() not in text and base64.b64encode(private).decode() not in text
+    # Slice 4b: every participant's trace, the gateway's decisions included, verifies.
+    verified = verify_tree(run_dir)
+    assert {"HOST", "J2", "J3", "J4", "J5", "GATEWAY", "PROBE"} <= set(verified)
+    assert all(v["ok"] for v in verified.values()), verified
     assert '"x-workbench-signature": "<redacted>"' in text.lower()
 
 
@@ -1936,6 +1980,203 @@ def test_gateway_refuses_bad_signatures_and_unsigned_clients(gated: tuple[Launch
         r = http.post(direct, content=BODY, headers={**_signed_headers(running.keys, "J2", time.time(), path="/mcp"),
                                                        "content-type": "application/json"})
         assert r.status_code == 403 and r.json()["refused_by"] == "agent"
+```
+
+### `tests/test_approval_trace.py`
+
+```python
+"""Slice 4b: signed human approvals and tamper-evident (hash-chained) traces."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mcp.types import TextContent
+
+from workbench.client import connect
+from workbench.scenario import CORRELATION_KEY
+from workbench.scenario.agents import APPROVAL_KEY
+from workbench.scenario.approval import ApprovalKey, evidence_hash, verify_approval
+from workbench.scenario.vignette import Host, run_vignette
+from workbench.trace import TraceRecorder
+from workbench.trace.__main__ import main as trace_main
+from workbench.trace.chain import GENESIS, record_hash, verify_file, verify_lines
+
+EVIDENCE = {"likelihood": "very likely", "probability": 0.88, "confidence": "high",
+            "reports": [{"id": "R-7", "rating": "B2"}]}
+CALL = {"nomination_id": "N-1", "decision": "approve", "approver": "Watch officer"}
+
+
+def _signed(key: ApprovalKey, **changes: Any) -> dict[str, Any]:
+    args = {**CALL, **{k: v for k, v in changes.items() if k in CALL}}
+    return key.sign(evidence=changes.get("evidence", EVIDENCE), **args)
+
+
+# --- approvals: unit -------------------------------------------------------------
+def test_a_valid_signed_approval_is_accepted() -> None:
+    key = ApprovalKey.generate()
+    record = _signed(key)
+    assert verify_approval(key.public_b64, record, evidence=EVIDENCE, **CALL) is None
+    assert record["algorithm"] == "Ed25519" and record["key_fingerprint"] == key.fingerprint
+    assert record["evidence_sha256"] == evidence_hash(EVIDENCE)
+    assert repr(key) == "ApprovalKey()"  # the private key never shows up in logs
+
+
+@pytest.mark.parametrize("field,value", [
+    ("decision", "reject"), ("approver", "Someone else"), ("nomination_id", "N-2"),
+])
+def test_a_call_that_differs_from_the_signed_approval_is_refused(field: str, value: str) -> None:
+    key = ApprovalKey.generate()
+    why = verify_approval(key.public_b64, _signed(key), evidence=EVIDENCE, **{**CALL, field: value})
+    assert why is not None and field in why
+
+
+@pytest.mark.parametrize("field,value", [
+    ("decision", "reject"), ("approver", "Someone else"), ("nomination_id", "N-2"),
+    ("decided_at", "2026-01-01T00:00:00+00:00"), ("evidence_sha256", "0" * 64),
+])
+def test_an_altered_approval_record_fails_its_signature(field: str, value: str) -> None:
+    key = ApprovalKey.generate()
+    record = {**_signed(key), field: value}
+    why = verify_approval(key.public_b64, record, evidence=EVIDENCE, **{**CALL, **({field: value} if field in CALL else {})})
+    assert why is not None and "signature does not verify" in why
+
+
+def test_an_approval_for_other_evidence_is_refused() -> None:
+    key = ApprovalKey.generate()
+    shown = {**EVIDENCE, "probability": 0.95}  # the person saw something else
+    why = verify_approval(key.public_b64, _signed(key, evidence=shown), evidence=EVIDENCE, **CALL)
+    assert why is not None and "different evidence" in why
+
+
+def test_unsigned_and_foreign_approvals_are_refused() -> None:
+    key, other = ApprovalKey.generate(), ApprovalKey.generate()
+    unsigned = {k: v for k, v in _signed(key).items() if k != "signature"}
+    assert "unsigned" in (verify_approval(key.public_b64, unsigned, evidence=EVIDENCE, **CALL) or "")
+    assert "not the operator console's key" in (verify_approval(key.public_b64, _signed(other), evidence=EVIDENCE, **CALL) or "")
+    forged = {**_signed(other), "key_fingerprint": key.fingerprint}  # claims the right key
+    assert "signature does not verify" in (verify_approval(key.public_b64, forged, evidence=EVIDENCE, **CALL) or "")
+    assert verify_approval(None, _signed(key), evidence=EVIDENCE, **CALL) is not None
+    assert verify_approval(key.public_b64, None, evidence=EVIDENCE, **CALL) is not None
+
+
+# --- approvals: end to end through J3 ----------------------------------------------
+@pytest.mark.anyio
+async def test_j3_accepts_only_a_genuine_signed_approval(agents: tuple[dict[str, str], Path], approval_key: ApprovalKey) -> None:
+    urls, run_dir = agents
+    shown: list[dict[str, Any]] = []
+    host = Host(urls, run_dir / "HOST", lambda _l: None, lambda nom: shown.append(nom), approval_key=approval_key)
+    summary = await run_vignette(host)  # the decider returns None: N-1 stays pending
+    nom = shown[0]
+    assert summary["decision"] is None
+
+    async def decide(record: Any, **changes: str) -> tuple[bool, str, dict[str, Any]]:
+        args = {"nomination_id": nom["id"], "decision": "approve", "approver": "Watch officer", **changes}
+        meta = {CORRELATION_KEY: "test-4b", **({APPROVAL_KEY: record} if record is not None else {})}
+        async with connect("http", TraceRecorder(trace_dir=None), url=urls["J3"]) as client:
+            result = await client.call_tool("decide_engagement", args, meta=meta)
+        text = " ".join(b.text for b in result.content if isinstance(b, TextContent))
+        return bool(result.is_error), text, dict(result.structured_content or {})
+
+    good = approval_key.sign(nomination_id=nom["id"], decision="approve", approver="Watch officer", evidence=nom["evidence"])
+    refusals = [
+        (None, {}, "no human approval record"),
+        ({k: v for k, v in good.items() if k != "signature"}, {}, "unsigned"),
+        (ApprovalKey.generate().sign(nomination_id=nom["id"], decision="approve", approver="Watch officer",
+                                     evidence=nom["evidence"]), {}, "not the operator console's key"),
+        (good, {"decision": "reject"}, "decision"),
+        (good, {"approver": "Someone else"}, "approver"),
+        ({**good, "decision": "reject"}, {"decision": "reject"}, "signature does not verify"),
+        (approval_key.sign(nomination_id=nom["id"], decision="approve", approver="Watch officer",
+                           evidence={**nom["evidence"], "confidence": "low"}), {}, "different evidence"),
+    ]
+    for record, changes, reason in refusals:
+        is_error, text, _ = await decide(record, **changes)
+        assert is_error and reason in text, (reason, text)
+
+    is_error, text, product = await decide(good)
+    assert not is_error, text
+    assert product["data"]["status"] == "APPROVED"
+    assert product["data"]["approval"]["signature"] == good["signature"]
+    # A second use of the same approval is refused: the nomination is no longer pending.
+    is_error, text, _ = await decide(good)
+    assert is_error and "already decided" in text
+
+
+# --- tamper-evident traces ------------------------------------------------------
+def _fresh_trace(tmp_path: Path, n: int = 6) -> Path:
+    recorder = TraceRecorder(trace_dir=tmp_path)
+    for i in range(1, n + 1):
+        recorder.record(direction="client->server", transport="http",
+                        payload={"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "x", "arguments": {"i": i}}})
+    assert recorder.file_path is not None
+    return recorder.file_path
+
+
+def _lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def test_every_record_is_chained(tmp_path: Path) -> None:
+    lines = [json.loads(x) for x in _lines(_fresh_trace(tmp_path))]
+    assert lines[0]["prev_hash"] == GENESIS
+    for before, after in zip(lines, lines[1:]):
+        assert after["prev_hash"] == before["hash"]
+    assert all(r["hash"] == record_hash(r) for r in lines)
+    verdict = verify_file(_fresh_trace(tmp_path / "b"))
+    assert verdict.ok and verdict.records == 6
+
+
+def test_verify_finds_an_edited_record(tmp_path: Path) -> None:
+    lines = _lines(_fresh_trace(tmp_path))
+    rec = json.loads(lines[2])  # seq 3
+    rec["payload"]["params"]["arguments"]["i"] = 99
+    lines[2] = json.dumps(rec)
+    verdict = verify_lines(lines)
+    assert (verdict.ok, verdict.seq, verdict.problem) == (False, 3, "edited")
+
+
+def test_verify_finds_an_edited_and_rehashed_record(tmp_path: Path) -> None:
+    lines = _lines(_fresh_trace(tmp_path))
+    rec = json.loads(lines[2])  # seq 3, edited and its own hash recomputed
+    rec["method"] = "tools/list"
+    rec["hash"] = record_hash(rec)
+    lines[2] = json.dumps(rec)
+    verdict = verify_lines(lines)
+    assert (verdict.ok, verdict.seq, verdict.problem) == (False, 3, "edited")
+
+
+def test_verify_finds_a_removed_record(tmp_path: Path) -> None:
+    lines = _lines(_fresh_trace(tmp_path))
+    del lines[3]  # seq 4
+    verdict = verify_lines(lines)
+    assert (verdict.ok, verdict.seq, verdict.problem) == (False, 4, "removed")
+    first = verify_lines(_lines(_fresh_trace(tmp_path / "b"))[1:])
+    assert (first.ok, first.seq, first.problem) == (False, 1, "removed")
+
+
+def test_verify_finds_swapped_records(tmp_path: Path) -> None:
+    lines = _lines(_fresh_trace(tmp_path))
+    lines[1], lines[4] = lines[4], lines[1]  # seq 2 and seq 5
+    verdict = verify_lines(lines)
+    assert (verdict.ok, verdict.seq, verdict.problem) == (False, 2, "reordered")
+
+
+def test_verify_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    good = _fresh_trace(tmp_path / "good")
+    assert trace_main(["verify", str(tmp_path / "good")]) == 0
+    assert "1 of 1 file(s) verified" in capsys.readouterr().out
+    bad = tmp_path / "bad.jsonl"
+    lines = _lines(good)
+    del lines[1]
+    bad.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert trace_main(["verify", str(good), str(bad)]) == 1
+    out = capsys.readouterr().out
+    assert "FAILED at seq 2: removed" in out and "1 of 2 file(s) verified" in out
 ```
 
 ### `tests/test_ui.py`
@@ -2253,6 +2494,20 @@ def find_free_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
+
+
+def find_free_ports(count: int, host: str = "127.0.0.1") -> list[int]:
+    """``count`` different unused ports. All sockets stay open until every port
+    is chosen, so the OS cannot hand out the same port twice (calling
+    ``find_free_port`` in a loop can)."""
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
+    try:
+        for sock in socks:
+            sock.bind((host, 0))
+        return [int(sock.getsockname()[1]) for sock in socks]
+    finally:
+        for sock in socks:
+            sock.close()
 
 
 def port_is_open(host: str, port: int, timeout: float = 0.2) -> bool:
@@ -3254,6 +3509,65 @@ from workbench.trace.transport import stdio_server_parameters, traced_http, trac
 __all__ = ["TraceRecord", "TraceRecorder", "stdio_server_parameters", "traced_http", "traced_stdio"]
 ```
 
+### `workbench/trace/__main__.py`
+
+```python
+"""Check trace files for tampering (slice 4b).
+
+    python -m workbench.trace verify traces/scenario/20261220T170311_123456Z
+    python -m workbench.trace verify traces/scenario/<run>/HOST/<file>.jsonl
+
+Each argument is a ``.jsonl`` file or a directory (searched recursively).
+Prints OK or the first seq at which the hash chain breaks and why (edited,
+removed, reordered). Exit status 0 when every file verifies, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from workbench.trace.chain import verify_file
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    files: list[Path] = []
+    for arg in args.paths:
+        path = Path(arg)
+        if path.is_dir():
+            files += sorted(path.rglob("*.jsonl"))
+        elif path.is_file():
+            files.append(path)
+        else:
+            print(f"MISSING  {path}", file=sys.stderr)
+            return 2
+    if not files:
+        print("No .jsonl files found.", file=sys.stderr)
+        return 2
+    failed = 0
+    for path in files:
+        verdict = verify_file(path)
+        failed += not verdict.ok
+        print(f"{'OK    ' if verdict.ok else 'FAILED'}  {path}  {verdict.describe()}")
+    print(f"{len(files) - failed} of {len(files)} file(s) verified.")
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m workbench.trace", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    verify = sub.add_parser("verify", help="Recompute the hash chain of trace files.")
+    verify.add_argument("paths", nargs="+", help="JSONL files or directories.")
+    verify.set_defaults(func=cmd_verify)
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
 ### `workbench/trace/recorder.py`
 
 ```python
@@ -3282,11 +3596,15 @@ this schema (``None`` fields are still present, for predictable parsing)::
         "mcp_headers": {"MCP-Protocol-Version": "2026-07-28",
                          "Mcp-Method": "tools/call",
                          "Mcp-Name": "define_mcp_term"}
-      }
+      },
+      "prev_hash": "9f2c...",                # slice 4b: the previous record's hash
+      "hash": "41ab..."                      # SHA-256 of this record (see trace/chain.py)
     }
 
 The recorder keeps the newest records in an in-memory ring buffer (for the
 UI) and appends every record to ``traces/<timestamp>.jsonl`` (for later).
+Records are hash-chained (slice 4b), so ``python -m workbench.trace verify``
+can tell whether a file was edited, cut or reordered after it was written.
 """
 
 from __future__ import annotations
@@ -3298,6 +3616,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+from workbench.trace.chain import Chain
 
 Direction = Literal["client->server", "server->client"]
 TransportName = Literal["stdio", "http"]
@@ -3359,6 +3679,7 @@ class TraceRecorder:
         self._lock = threading.Lock()
         self._seq = 0
         self._listeners: list[Callable[[TraceRecord], None]] = []
+        self._chain = Chain()  # slice 4b: prev_hash/hash on every record
         # (direction, request id) -> (method, protocol version), so a response
         # can say which request it answers and which version it was sent under.
         self._requests_by_id: dict[tuple[str, Any], tuple[str | None, str | None]] = {}
@@ -3412,10 +3733,11 @@ class TraceRecorder:
         with self._lock:
             self._seq += 1
             record["seq"] = self._seq
+            self._chain.seal(record)
             self._buffer.append(record)
             if self.file_path is not None:
                 with self.file_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
             listeners = list(self._listeners)
         for listener in listeners:
             listener(record)
@@ -3458,6 +3780,197 @@ def _protocol_version(payload: dict[str, Any], http: dict[str, Any] | None) -> s
         if isinstance(meta, dict) and PROTOCOL_VERSION_META_KEY in meta:
             return str(meta[PROTOCOL_VERSION_META_KEY])
     return None
+```
+
+### `workbench/trace/chain.py`
+
+```python
+"""Tamper-evident JSONL: a hash chain over trace records (slice 4b).
+
+Every record carries two extra fields:
+
+* ``prev_hash``: the ``hash`` of the record before it (64 zeros for the first);
+* ``hash``: SHA-256 of the record's canonical JSON (sorted keys, no
+  whitespace), computed over every field except ``hash`` itself, so it
+  covers ``prev_hash`` too.
+
+Because each hash covers the previous one, changing, deleting or reordering
+any record breaks the chain at that point, and ``verify_lines`` says where.
+
+What a chain does NOT do: someone who can rewrite the whole file can
+recompute every hash after their edit, and dropping records from the END
+leaves a shorter chain that still verifies. Real systems close those gaps by
+signing the latest hash or copying it somewhere the writer cannot change.
+This is a teaching control, not accredited audit logging.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+#: ``prev_hash`` of the first record in a chain.
+GENESIS = "0" * 64
+
+
+def canonical_json(obj: Any) -> bytes:
+    """The one byte form a record is hashed in: sorted keys, no whitespace, UTF-8."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+
+
+def record_hash(record: dict[str, Any]) -> str:
+    """SHA-256 (hex) of a record's canonical JSON, leaving out its own ``hash``."""
+    return hashlib.sha256(canonical_json({k: v for k, v in record.items() if k != "hash"})).hexdigest()
+
+
+class Chain:
+    """Seals records one after another. Thread-safe.
+
+    ``seal`` gives a record ``seq`` (1, 2, 3 ... unless it already has one),
+    ``prev_hash`` and ``hash``, in place, and returns it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._head = GENESIS
+        self._seq = 0
+
+    def seal(self, record: dict[str, Any], write: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        """Chain ``record``; if ``write`` is given, call it under the same lock,
+        so the order in the file is the order of the chain."""
+        with self._lock:
+            self._seq += 1
+            record.setdefault("seq", self._seq)
+            record["prev_hash"] = self._head
+            record["hash"] = record_hash(record)
+            self._head = record["hash"]
+            if write is not None:
+                write(record)
+        return record
+
+    @property
+    def head(self) -> str:
+        """The latest record's hash (``GENESIS`` before the first)."""
+        with self._lock:
+            return self._head
+
+
+class ChainedLog:
+    """An append-only JSONL file whose records are chained. One writer per file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.chain = Chain()
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def append(self, record: dict[str, Any]) -> dict[str, Any]:
+        return self.chain.seal(record, self._write)
+
+    def _write(self, record: dict[str, Any]) -> None:
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+
+
+@dataclass
+class Verdict:
+    """The result of checking one chained file."""
+
+    ok: bool
+    records: int
+    seq: int | None = None      # the first seq that fails
+    problem: str | None = None  # edited | removed | reordered | not chained | not JSON
+    detail: str | None = None
+    head: str | None = None     # the last good hash
+
+    def describe(self) -> str:
+        if self.ok:
+            return f"OK ({self.records} records)"
+        where = f"seq {self.seq}: " if self.seq is not None else ""
+        return f"FAILED at {where}{self.problem}. {self.detail}"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "records": self.records, "seq": self.seq, "problem": self.problem,
+                "detail": self.detail, "summary": self.describe()}
+
+
+def verify_lines(lines: Iterable[str]) -> Verdict:
+    """Recompute the chain over JSONL lines and report the first break.
+
+    Checks, in order, for each record: it parses and has ``prev_hash`` and
+    ``hash``; its ``seq`` is the next one expected (otherwise a record was
+    removed, or records were reordered); its content still matches its
+    ``hash`` (otherwise it was edited); and its ``prev_hash`` matches the
+    record before it (otherwise the record before was edited and re-hashed).
+    """
+    records: list[dict[str, Any]] = []
+    for n, line in enumerate((ln for ln in lines if ln.strip()), start=1):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            return Verdict(False, len(records), None, "not JSON", f"Line {n} is not a JSON object.")
+        if not isinstance(rec, dict):
+            return Verdict(False, len(records), None, "not JSON", f"Line {n} is not a JSON object.")
+        records.append(rec)
+
+    prev = GENESIS
+    expected = 1
+    for i, rec in enumerate(records):
+        if "hash" not in rec or "prev_hash" not in rec:
+            return Verdict(False, i, rec.get("seq"), "not chained",
+                           "The record has no prev_hash/hash (written before slice 4b, or stripped).", prev)
+        seq = rec.get("seq")
+        if seq != expected:
+            later = {r.get("seq") for r in records[i + 1:]}
+            if expected in later:
+                return Verdict(False, i, expected, "reordered",
+                               f"Found seq {seq} where seq {expected} belongs; seq {expected} appears later.", prev)
+            return Verdict(False, i, expected, "removed",
+                           f"Seq {expected} is missing: the next record present is seq {seq}.", prev)
+        if record_hash(rec) != rec["hash"]:
+            return Verdict(False, i, seq, "edited", "The record's content no longer matches its hash.", prev)
+        if rec["prev_hash"] != prev:
+            if i == 0:
+                return Verdict(False, i, seq, "removed",
+                               "The first record does not start the chain (prev_hash is not 64 zeros).", prev)
+            return Verdict(False, i, expected - 1, "edited",
+                           f"Seq {expected - 1} was changed and re-hashed: seq {seq} still links to the original.", prev)
+        prev = rec["hash"]
+        expected += 1
+    return Verdict(True, len(records), head=prev)
+
+
+def verify_file(path: Path) -> Verdict:
+    """``verify_lines`` over a file."""
+    with path.open(encoding="utf-8") as fh:
+        return verify_lines(fh)
+
+
+def verify_tree(root: Path) -> dict[str, dict[str, Any]]:
+    """Verify every ``*.jsonl`` under ``root``, grouped by first sub-directory (participant).
+
+    Returns ``{participant: {"ok", "files", "records", "summary", "failures"}}``,
+    e.g. ``{"HOST": {...}, "J2": {...}, "GATEWAY": {...}}``.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for path in sorted(root.rglob("*.jsonl")):
+        rel = path.relative_to(root)
+        who = rel.parts[0] if len(rel.parts) > 1 else "."
+        entry = out.setdefault(who, {"ok": True, "files": 0, "records": 0, "failures": []})
+        verdict = verify_file(path)
+        entry["files"] += 1
+        entry["records"] += verdict.records
+        if not verdict.ok:
+            entry["ok"] = False
+            entry["failures"].append({"file": rel.as_posix(), **verdict.as_dict()})
+    for entry in out.values():
+        entry["summary"] = (f"{entry['records']} records in {entry['files']} file(s)" if entry["ok"]
+                            else f"FAILED: {entry['failures'][0]['file']} {entry['failures'][0]['summary']}")
+    return out
 ```
 
 ### `workbench/trace/transport.py`
@@ -4347,6 +4860,7 @@ from mcp.types import TextContent, ToolAnnotations
 from workbench import __version__
 from workbench.client import connect
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING, META_PREFIX, ROLES
+from workbench.scenario.approval import verify_approval
 from workbench.scenario.fusion import FRESH_HOURS, age_hours, confidence_at_least, fuse
 from workbench.scenario.world import SCENARIO_NOW
 from workbench.trace import TraceRecorder
@@ -4672,7 +5186,8 @@ def build_j5(world: dict[str, Any], peers: Peers) -> MCPServer:
 
 
 # --------------------------------------------------------------------------- J3
-def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
+def build_j3(world: dict[str, Any], peers: Peers, approval_public_key: str | None = None) -> MCPServer:
+    """J3. ``approval_public_key`` (slice 4b) verifies the host's signed human approvals."""
     mcp = _server("J3")
     nominations: dict[str, dict[str, Any]] = {}
 
@@ -4746,14 +5261,19 @@ def build_j3(world: dict[str, Any], peers: Peers) -> MCPServer:
         if nom["status"] != "PENDING_HUMAN_DECISION":
             raise ToolError(f"{nomination_id} was already decided: {nom['status']}.")
         # Defence in depth: the host must attach the human approval record it
-        # collected. The server cannot verify a human from here (week 5 adds
-        # signed approvals); it can refuse calls that do not even claim one.
+        # collected, signed with the operator console's Ed25519 key (slice 4b).
+        # J3 holds only the public key: it can check an approval, never make one.
         record = (ctx.request_context.meta or {}).get(APPROVAL_KEY)
-        if not isinstance(record, dict) or record.get("approver") != approver or record.get("decision") != decision:
-            raise ToolError("Refused: no matching human approval record in _meta. A person must decide before this tool is called.")
+        why = verify_approval(approval_public_key, record, nomination_id=nomination_id, decision=decision,
+                              approver=approver, evidence=nom["evidence"])
+        if why:
+            raise ToolError(f"Refused: {why}. A person must decide, and the operator console must sign it.")
         nom["status"] = "APPROVED" if decision == "approve" else "REJECTED"
         nom["decided_by"] = approver
-        nom["decided_at"] = record.get("decided_at")
+        nom["decided_at"] = record["decided_at"]
+        # Keep the proof with the decision: the signature and what it covers, never a private key.
+        nom["approval"] = {k: record[k] for k in ("algorithm", "key_fingerprint", "signature", "evidence_sha256")}
+        nom["approval"]["verified_by"] = "J3"
         return _product("J3", "engagement decision record", ctx, {
             **nom, "effects": "none (notional exercise: the decision is recorded and nothing else happens).",
         })
@@ -4765,11 +5285,14 @@ BUILDERS = {"J2": build_j2, "J3": build_j3, "J4": build_j4, "J5": build_j5, "J6"
 
 
 def build_agent(role: str, world: dict[str, Any], peer_urls: dict[str, str], recorder: TraceRecorder,
-                signer: Any = None) -> MCPServer:
+                signer: Any = None, approval_public_key: str | None = None) -> MCPServer:
     """Build one directorate's MCP server, wired to its peers."""
     if role not in BUILDERS:
         raise ValueError(f"Unknown role {role!r}; expected one of {', '.join(BUILDERS)}")
-    return BUILDERS[role](world, Peers(role, peer_urls, recorder, signer))
+    peers = Peers(role, peer_urls, recorder, signer)
+    if role == "J3":
+        return build_j3(world, peers, approval_public_key)
+    return BUILDERS[role](world, peers)
 ```
 
 ### `workbench/scenario/policy.py`
@@ -4855,6 +5378,7 @@ from mcp.types import TextContent
 from workbench.client import connect
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
 from workbench.scenario.agents import APPROVAL_KEY
+from workbench.scenario.approval import ApprovalKey
 from workbench.scenario.policy import mode_for
 from workbench.trace import TraceRecorder
 
@@ -4881,9 +5405,12 @@ class Host:
     """The operator console: calls directorates and enforces the approval policy."""
 
     def __init__(self, urls: dict[str, str], trace_dir: Path | None, say: Say, decider: Decider,
-                 signer: Any = None) -> None:
+                 signer: Any = None, approval_key: ApprovalKey | None = None) -> None:
         self.urls = urls
         self.signer = signer  # slice 4a: signs every call as HOST (None without the gateway)
+        # Slice 4b: signs human approvals. J3 holds the public half; without
+        # this key the host cannot get any decision accepted (fail safe).
+        self.approval_key = approval_key
         self.recorder = TraceRecorder(trace_dir=trace_dir)
         self.correlation_id = f"run-{uuid.uuid4().hex[:8]}"
         self.say = say
@@ -5002,13 +5529,25 @@ async def human_decision(host: Host, nom: dict[str, Any], summary: dict[str, Any
         host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", "outcome": "no decision; not called"})
         return
     decision, approver = choice
-    record = {"approver": approver, "decision": decision, "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
-    host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop", **record})
+    # Slice 4b: sign what the person decided AND a hash of the evidence they
+    # were shown, so J3 can tell if anything changed on the way.
+    if host.approval_key is not None:
+        record = host.approval_key.sign(nomination_id=nom["id"], decision=decision, approver=approver,
+                                        evidence=nom["evidence"])
+        say(f"   Approval signed with the operator console's key {record['key_fingerprint']}.")
+    else:
+        record = {"approver": approver, "decision": decision, "nomination_id": nom["id"],
+                  "decided_at": datetime.now(UTC).isoformat(timespec="seconds")}
+        say("   No approval key: the record is unsigned, so J3 will refuse it.")
+    host.approvals.append({"tool": "decide_engagement", "mode": "human_in_loop",
+                           **{k: v for k, v in record.items() if k != "signature"}})
     result = await host.call("J3", "decide_engagement",
                              {"nomination_id": nom["id"], "decision": decision, "approver": approver},
                              extra_meta={APPROVAL_KEY: record})
-    summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"]}
-    say(f"   {result['id']} {result['status']} by {result['decided_by']}. Effects: {result['effects']}")
+    summary["decision"] = {"status": result["status"], "decided_by": result["decided_by"],
+                           "approval": result.get("approval")}
+    say(f"   {result['id']} {result['status']} by {result['decided_by']}; J3 verified the signature. "
+        f"Effects: {result['effects']}")
 
 
 def describe_nomination(nom: dict[str, Any]) -> str:
@@ -5185,13 +5724,17 @@ def _spawn(name: str, args: list[str], env: dict[str, str], run_dir: Path | None
 
 def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | None, *,
                  gateway_port: int | None = None, keys: dict[str, bytes] | None = None,
-                 ) -> list[subprocess.Popen[bytes]]:
+                 approval_public_key: str | None = None) -> list[subprocess.Popen[bytes]]:
     """Start one process per directorate (and the gateway, if asked) and wait until all listen.
 
     With ``gateway_port`` (slice 4a), each agent gets only its own key and the
     gateway's verification key, reaches its peers through the gateway, and
     accepts only gateway-forwarded requests; the gateway gets every key.
+
+    ``approval_public_key`` (slice 4b) goes to J3 only, to verify the host's
+    signed human approvals. Without it J3 refuses every decision.
     """
+    from workbench.scenario.approval import ENV_APPROVAL_PUBLIC_KEY
     from workbench.scenario.identity import ENV_AGENT_KEY, ENV_ALL_KEYS, ENV_GATEWAY_KEY, GATEWAY, keys_to_env
 
     listen = dict(ports)
@@ -5199,6 +5742,8 @@ def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | No
         if keys is None:
             raise ValueError("a gateway needs the participants' keys")
         listen[GATEWAY] = gateway_port
+    if len(set(listen.values())) != len(listen):
+        raise AgentStartError(f"Each agent and the gateway need their own port: {listen}")
     busy = [f"{r}:{p}" for r, p in listen.items() if port_is_open(host, p)]
     if busy:
         raise AgentStartError(f"Port(s) already in use: {', '.join(busy)}. Stop what is using them or choose other ports.")
@@ -5210,6 +5755,8 @@ def start_agents(host: str, ports: dict[str, int], seed: int, run_dir: Path | No
         args = [sys.executable, "-m", "workbench.scenario", "serve", "--role", role, "--host", host,
                 "--ports", port_arg, "--seed", str(seed)]
         env = dict(base_env)
+        if role == "J3" and approval_public_key:
+            env[ENV_APPROVAL_PUBLIC_KEY] = approval_public_key
         if gateway_port is not None:
             assert keys is not None
             args += ["--gateway", f"http://{host}:{gateway_port}"]
@@ -5260,6 +5807,7 @@ class Launch:
     direct_urls: dict[str, str]
     gateway_port: int | None = None
     keys: dict[str, bytes] = field(default_factory=dict, repr=False)
+    approval_key: Any = field(default=None, repr=False)  # slice 4b: the host's Ed25519 key
 
     @property
     def host_signer(self) -> Any:
@@ -5273,16 +5821,25 @@ class Launch:
 
 def launch(host: str, ports: dict[str, int], seed: int, run_dir: Path | None,
            gateway_port: int | None = None) -> Launch:
-    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a)."""
+    """Start the agents, behind the gateway if ``gateway_port`` is given (slice 4a).
+
+    Always generates the host's approval key pair (slice 4b) and gives J3 the
+    public half; the private half stays in the returned ``Launch``.
+    """
+    from workbench.scenario.approval import ApprovalKey
+
+    approval = ApprovalKey.generate()
     direct = {r: agent_url(host, p) for r, p in ports.items()}
     if gateway_port is None:
-        return Launch(start_agents(host, ports, seed, run_dir), direct, direct)
+        procs = start_agents(host, ports, seed, run_dir, approval_public_key=approval.public_b64)
+        return Launch(procs, direct, direct, approval_key=approval)
     from workbench.scenario.identity import generate_keys
 
     keys = generate_keys(["HOST", *ROLES])
-    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys)
+    procs = start_agents(host, ports, seed, run_dir, gateway_port=gateway_port, keys=keys,
+                         approval_public_key=approval.public_b64)
     urls = {r: gateway_url(f"http://{host}:{gateway_port}", r) for r in ports}
-    return Launch(procs, urls, direct, gateway_port, keys)
+    return Launch(procs, urls, direct, gateway_port, keys, approval)
 ```
 
 ### `workbench/scenario/llm.py`
@@ -5705,7 +6262,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -5714,6 +6270,8 @@ from workbench.scenario.llm import (
     LLMConfig, ModelSession, ModelTurn, PlanStep, ScriptedSession, ToolCall, ToolSpec, open_session,
 )
 from workbench.scenario.vignette import Host, ToolFailed, human_decision
+from workbench.trace.chain import ChainedLog
+from workbench.trace.recorder import utc_timestamp
 
 SEPARATOR = "__"
 MAX_RESULT_CHARS = 12000  # keep one tool result from flooding the model's context
@@ -5778,16 +6336,11 @@ class _Transcript:
     """Append-only JSONL record of the model side of the conversation."""
 
     def __init__(self, path: Path | None) -> None:
-        self.path = path
-        if path:
-            path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = ChainedLog(path) if path else None  # hash-chained (slice 4b)
 
     def write(self, record: dict[str, Any]) -> None:
-        if not self.path:
-            return
-        record = {"ts": datetime.now(UTC).isoformat(timespec="milliseconds"), "marking": MARKING, **record}
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, default=str) + "\n")
+        if self.log is not None:
+            self.log.append({"ts": utc_timestamp(), "marking": MARKING, **record})
 
 
 async def model_tools(host: Host) -> tuple[list[ToolSpec], dict[str, tuple[str, str]], list[str]]:
@@ -5959,8 +6512,9 @@ its tools, and the ``callerAgent`` value in ``_meta`` was only a claim. Now:
 
 Why HMAC and not certificates? Everything here runs on one machine, so a
 shared secret per participant is the smallest thing that teaches the idea
-(identity proved per request) with only the standard library. Slice 4b adds
-public-key signatures, where the verifier must not be able to sign.
+(identity proved per request) with only the standard library. Slice 4b uses
+public-key signatures (Ed25519) for human approvals, where the verifier must
+not be able to sign.
 
 Limits, on purpose: there is no replay cache (a captured request can be
 replayed for up to ``MAX_SKEW_SECONDS``), and anyone who can read a process's
@@ -6232,6 +6786,7 @@ from starlette.routing import Route
 
 from workbench.scenario import CALLER_KEY, CORRELATION_KEY, MARKING
 from workbench.scenario.acl import check
+from workbench.trace.chain import ChainedLog
 from workbench.trace.recorder import utc_timestamp
 from workbench.scenario.identity import (
     AGENT_HEADER,
@@ -6262,17 +6817,14 @@ def _jsonrpc_fields(body: bytes) -> tuple[str | None, str | None, dict[str, Any]
 
 def build_gateway(agent_urls: dict[str, str], keys: dict[str, bytes], trace_dir: Path | None) -> Starlette:
     """The gateway app. ``agent_urls`` are the agents' own (loopback) URLs."""
-    log_path = trace_dir / "decisions.jsonl" if trace_dir else None
-    if log_path:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Hash-chained (slice 4b): an edited, removed or reordered decision shows up
+    # in ``python -m workbench.trace verify``.
+    log = ChainedLog(trace_dir / "decisions.jsonl") if trace_dir else None
     state: dict[str, httpx2.AsyncClient] = {}
 
     def record(entry: dict[str, Any]) -> None:
-        if log_path is None:
-            return
-        entry = {"ts": utc_timestamp(), "marking": MARKING, **entry}
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        if log is not None:
+            log.append({"ts": utc_timestamp(), "marking": MARKING, **entry})
 
     def refuse(status: int, reason: str, entry: dict[str, Any]) -> Response:
         record({**entry, "allowed": False, "status": status, "reason": reason})
@@ -6435,6 +6987,147 @@ async def run_probes(gateway_urls: dict[str, str], direct_urls: dict[str, str], 
     return results
 ```
 
+### `workbench/scenario/approval.py`
+
+```python
+"""Signed human approvals (slice 4b).
+
+Slice 1 made J3 refuse ``decide_engagement`` unless the call carried a human
+approval record in ``_meta``. Anyone could write such a record. Slice 4b
+signs it:
+
+* At run start the host (the operator console) generates an Ed25519 key
+  pair in memory. J3 receives only the PUBLIC key (in its environment).
+* When a person decides, the host signs the record: approver, decision,
+  decided_at, nomination_id and ``evidence_sha256``, a hash of the evidence
+  the person was shown.
+* J3 verifies the signature with the public key, checks every field against
+  the call's arguments, and recomputes the evidence hash from the
+  nomination it holds. Any difference is a refusal.
+
+So a model, a compromised peer or a careless script cannot approve an
+engagement, change a rejection into an approval, move an approval to
+another nomination, or reuse one after the evidence changed.
+
+Ed25519 comes from the ``cryptography`` package, which the MCP SDK already
+installs; no new dependency. The private key never leaves the host's memory
+and is never written to disk, a trace or a summary.
+
+Teaching control in a synthetic exercise, not accredited security: one key
+stands for "the operator console", not for a named person (that needs a
+smart card or similar), and the key is only as safe as the host process.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from workbench.trace.chain import canonical_json
+
+#: Environment variable that carries the host's public key to J3 (base64, 32 bytes).
+ENV_APPROVAL_PUBLIC_KEY = "WORKBENCH_APPROVAL_PUBLIC_KEY"
+
+ALGORITHM = "Ed25519"
+
+#: The fields the signature covers, in the record.
+SIGNED_FIELDS = ("approver", "decision", "decided_at", "nomination_id", "evidence_sha256")
+
+
+def evidence_hash(evidence: Any) -> str:
+    """SHA-256 (hex) of the evidence a person was shown, in canonical JSON."""
+    return hashlib.sha256(canonical_json(evidence)).hexdigest()
+
+
+def fingerprint(public_raw: bytes) -> str:
+    """A short, readable name for a public key, e.g. ``ed25519:3f9a1c0b7d2e4f61``."""
+    return "ed25519:" + hashlib.sha256(public_raw).hexdigest()[:16]
+
+
+def _signed_bytes(record: dict[str, Any]) -> bytes:
+    return canonical_json({k: record.get(k) for k in SIGNED_FIELDS})
+
+
+@dataclass(frozen=True)
+class ApprovalKey:
+    """The host's signing key. In memory only; ``repr`` never shows it."""
+
+    private: Ed25519PrivateKey = field(repr=False)
+
+    @classmethod
+    def generate(cls) -> ApprovalKey:
+        return cls(Ed25519PrivateKey.generate())
+
+    @property
+    def public_raw(self) -> bytes:
+        return self.private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    @property
+    def public_b64(self) -> str:
+        """What J3 is given (safe to share: it can verify, not sign)."""
+        return base64.b64encode(self.public_raw).decode("ascii")
+
+    @property
+    def fingerprint(self) -> str:
+        return fingerprint(self.public_raw)
+
+    def sign(self, *, nomination_id: str, decision: str, approver: str, evidence: Any,
+             decided_at: str | None = None) -> dict[str, Any]:
+        """Build and sign the humanApproval record for one decision."""
+        record: dict[str, Any] = {
+            "approver": approver,
+            "decision": decision,
+            "decided_at": decided_at or datetime.now(UTC).isoformat(timespec="seconds"),
+            "nomination_id": nomination_id,
+            "evidence_sha256": evidence_hash(evidence),
+        }
+        signature = self.private.sign(_signed_bytes(record))
+        return {**record, "algorithm": ALGORITHM, "key_fingerprint": self.fingerprint,
+                "signature": base64.b64encode(signature).decode("ascii")}
+
+
+def load_public_key(public_b64: str) -> Ed25519PublicKey:
+    """Parse the base64 public key J3 was given."""
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(public_b64, validate=True))
+
+
+def verify_approval(public_b64: str | None, record: Any, *, nomination_id: str, decision: str,
+                    approver: str, evidence: Any) -> str | None:
+    """Check a humanApproval record. Returns ``None`` if valid, else the reason.
+
+    Run by J3 inside ``decide_engagement``: ``nomination_id``, ``decision`` and
+    ``approver`` are the call's arguments; ``evidence`` is the evidence J3
+    attached to that nomination when it was made.
+    """
+    if not public_b64:
+        return "J3 has no approval verification key, so no approval can be accepted"
+    if not isinstance(record, dict):
+        return "no human approval record in _meta"
+    if not record.get("signature"):
+        return "the approval record is unsigned"
+    public_raw = base64.b64decode(public_b64)
+    if record.get("key_fingerprint") != fingerprint(public_raw):
+        return f"the approval names key {record.get('key_fingerprint')!r}, not the operator console's key"
+    try:
+        signature = base64.b64decode(str(record["signature"]), validate=True)
+        load_public_key(public_b64).verify(signature, _signed_bytes(record))
+    except (InvalidSignature, ValueError):
+        return "the signature does not verify: the record was altered or signed by another key"
+    for name, actual in (("nomination_id", nomination_id), ("decision", decision), ("approver", approver)):
+        if record.get(name) != actual:
+            return f"the signed approval says {name}={record.get(name)!r} but the call says {actual!r}"
+    if record.get("evidence_sha256") != evidence_hash(evidence):
+        return f"the approver saw different evidence from what J3 holds for {nomination_id}"
+    return None
+```
+
 ### `workbench/scenario/runner.py`
 
 ```python
@@ -6478,6 +7171,7 @@ from workbench.scenario.hops import collect_hops
 from workbench.scenario.llm import LLMConfig, LLMConfigError
 from workbench.scenario.policy import mode_for
 from workbench.scenario.vignette import Choice, Host, run_vignette
+from workbench.trace.chain import verify_tree
 
 # idle -> starting -> running -> awaiting_decision -> running -> finished
 #                                                  \-> failed / stopped
@@ -6529,6 +7223,8 @@ class ScenarioRunner:
             "summary": self.summary,
             "agents_running": any(p.poll() is None for p in self._procs),
             "gateway": self.launch.gateway_port if self.launch else None,
+            # Slice 4b: the fingerprint of the key that signs approvals (public; never the key).
+            "approval_key": self.launch.approval_key.fingerprint if self.launch and self.launch.approval_key else None,
             "driver": self.driver,
             "model": model_settings(),
         }
@@ -6572,7 +7268,8 @@ class ScenarioRunner:
             self.status, self.error = "failed", str(exc)
             self.say(f"Could not start the agents: {exc}")
             raise RuntimeError(str(exc)) from exc
-        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer)
+        self.host = Host(self.urls, self.run_dir / "HOST", self.say, self._decide, signer=self.launch.host_signer,
+                         approval_key=self.launch.approval_key)
         self.status = "running"
         task_group.start_soon(self._run)
 
@@ -6633,6 +7330,11 @@ class ScenarioRunner:
                     self.summary["probes"] = await run_probes(
                         self.urls, self.launch.direct_urls, self.launch.keys, self.host.correlation_id,
                         self.run_dir / "PROBE", self.say, self.run_dir / "GATEWAY" / "decisions.jsonl")
+                assert self.run_dir is not None
+                self.summary["trace_verification"] = await anyio.to_thread.run_sync(verify_tree, self.run_dir)
+                failed = [w for w, r in self.summary["trace_verification"].items() if not r["ok"]]
+                self.say("Trace check: every participant's hash chain verifies." if not failed
+                         else f"Trace check FAILED for {', '.join(failed)}.")
                 self.status = "finished"
                 if self.launch is not None and self.launch.gateway_port:
                     self.say("Run finished. The agents are still up behind the gateway. The Workbench tab is an unsigned "
@@ -6706,19 +7408,24 @@ from workbench.scenario.llm import DEFAULT_ANTHROPIC_MODEL, PROVIDERS, LLMConfig
 from workbench.scenario.probes import run_probes
 from workbench.scenario.processes import AgentStartError, agent_url, gateway_url, launch, parse_ports
 from workbench.scenario.vignette import Host, describe_nomination, run_vignette
+from workbench.trace.chain import verify_tree
 from workbench.scenario.world import build_world
 from workbench.trace import TraceRecorder
 
 def cmd_serve(args: argparse.Namespace) -> None:
     from workbench.scenario.agents import build_agent
 
+    from workbench.scenario.approval import ENV_APPROVAL_PUBLIC_KEY
+
     ports = parse_ports(args.ports)
     recorder = TraceRecorder(trace_dir=Path(args.trace_dir) if args.trace_dir else None)
+    # Slice 4b: J3 verifies signed human approvals with the host's public key.
+    approval_public = os.environ.get(ENV_APPROVAL_PUBLIC_KEY) if args.role == "J3" else None
     warn_if_exposed(args.host, f"The {args.role} agent")
     print(f"{args.role} agent ({ROLES[args.role]}): {agent_url(args.host, ports[args.role])}  [{MARKING}]", file=sys.stderr, flush=True)
     if not args.gateway:
         urls = {r: agent_url(args.host, p) for r, p in ports.items() if r != args.role}
-        server = build_agent(args.role, build_world(args.seed), urls, recorder)
+        server = build_agent(args.role, build_world(args.seed), urls, recorder, approval_public_key=approval_public)
         server.run(transport="streamable-http", host=args.host, port=ports[args.role], streamable_http_path=DEFAULT_MCP_PATH)
         return
     # Slice 4a: peers are reached through the gateway, every call is signed with
@@ -6731,7 +7438,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if own_key is None or gateway_key is None:
         raise SystemExit(f"--gateway needs {ENV_AGENT_KEY} and {ENV_GATEWAY_KEY} in the environment (set by run/up).")
     urls = {r: gateway_url(args.gateway, r) for r in ROLES if r != args.role}
-    server = build_agent(args.role, build_world(args.seed), urls, recorder, Signer(args.role, own_key))
+    server = build_agent(args.role, build_world(args.seed), urls, recorder, Signer(args.role, own_key),
+                         approval_public_key=approval_public)
     app = RequireGateway(server.streamable_http_app(streamable_http_path=DEFAULT_MCP_PATH, host=args.host), gateway_key)
     uvicorn.run(app, host=args.host, port=ports[args.role], log_config=None)
 
@@ -6811,7 +7519,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     if running.gateway_port:
         print(f"Gateway on port {running.gateway_port}: every call is signed and checked against the access policy.")
     try:
-        host = Host(urls, run_dir / "HOST", print, make_decider(args), signer=running.host_signer)
+        host = Host(urls, run_dir / "HOST", print, make_decider(args), signer=running.host_signer,
+                    approval_key=running.approval_key)
         if config is None:
             summary = anyio.run(run_vignette, host)
         else:
@@ -6831,6 +7540,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(table)
     summary["approvals"] = host.approvals
     summary["hop_count"] = len(hops)
+    # Slice 4b: recompute every participant's hash chain before writing the summary.
+    summary["trace_verification"] = verify_tree(run_dir)
+    print("\nTrace check (hash chains; also: python -m workbench.trace verify <run directory>):")
+    for who, result in summary["trace_verification"].items():
+        print(f"  {who:<8} {'verified, ' if result['ok'] else ''}{result['summary']}")
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (run_dir / "hops.txt").write_text(table + "\n", encoding="utf-8")
     print(f"\nSummary, hops and every agent's trace: {run_dir}")
@@ -7481,6 +8195,7 @@ def main(argv: list[str] | None = None) -> None:
     <section id="scn-decision" class="panel decision" aria-labelledby="scn-decision-h" hidden>
       <h2 id="scn-decision-h" tabindex="-1">Human in the loop: your decision is required</h2>
       <div id="scn-nomination"></div>
+      <p id="scn-signing" class="hint"></p>
       <label for="scn-approver">Your name or role (recorded with the decision)</label>
       <input id="scn-approver" type="text" autocomplete="off" spellcheck="false">
       <div class="row">
@@ -7490,6 +8205,14 @@ def main(argv: list[str] | None = None) -> None:
       </div>
       <p class="hint">Only the decision and your name are recorded; no effects are simulated. Leave pending: nothing happens.</p>
       <p id="scn-decision-message" class="message" aria-live="polite"></p>
+    </section>
+
+    <section id="scn-integrity" class="panel" aria-labelledby="integrity-h" hidden>
+      <h2 id="integrity-h">Integrity checks (slice 4b)</h2>
+      <p id="scn-approval"></p>
+      <h3>Trace hash chains, per participant</h3>
+      <ul id="scn-verify" class="verify"></ul>
+      <p class="hint">Check them again at any time with <code>python -m workbench.trace verify &lt;run directory&gt;</code>.</p>
     </section>
 
     <div class="scenario-grid">
@@ -7674,6 +8397,11 @@ fieldset.driver { border: 1px solid var(--border); border-radius: 6px; padding: 
 fieldset.driver label { display: inline-flex; gap: .35rem; align-items: center; margin-right: 1.2rem; font-weight: normal; }
 fieldset.driver .hint { margin: .3rem 0 0; }
 .hop.refused .bar { outline: 2px dashed var(--err); outline-offset: -2px; }
+
+/* Slice 4b: integrity checks */
+.verify { list-style: none; padding: 0; margin: 0.25rem 0; }
+.verify li { padding: 0.2rem 0; }
+.verify .who { display: inline-block; min-width: 5.5rem; font-family: ui-monospace, Consolas, monospace; font-weight: 600; }
 ```
 
 ### `workbench/ui/static/app.js`
@@ -8154,12 +8882,48 @@ function renderScenario(data) {
     scn.pendingId = null;
     document.title = "MCP Workbench";
   }
+  $("scn-signing").textContent = data.approval_key
+    ? `Your decision is signed with the operator console's Ed25519 key ${data.approval_key}, together with a hash ` +
+      "of the evidence shown here. J3 checks the signature and refuses anything that does not match."
+    : "";
+  renderIntegrity(data);
   renderModel(data.model);
   const run = [];
   if (data.correlation_id) run.push(`Correlation ID ${data.correlation_id}`);
   if (data.run_dir) run.push(`traces in ${data.run_dir}`);
   if (data.agents_running && data.urls && data.urls.J2) run.push(`agents up (J2 at ${data.urls.J2})`);
   $("scn-run").textContent = run.join("; ");
+}
+
+// Slice 4b: the signed approval J3 verified, and each participant's hash-chain check.
+function renderIntegrity(data) {
+  const summary = data.summary || {};
+  const checks = summary.trace_verification;
+  const approval = summary.decision && summary.decision.approval;
+  $("scn-integrity").hidden = !checks && !approval;
+  if ($("scn-integrity").hidden) return;
+  $("scn-approval").textContent = approval
+    ? `Decision ${summary.decision.status} by ${summary.decision.decided_by}: signed (${approval.algorithm}, key ` +
+      `${approval.key_fingerprint}) and verified by ${approval.verified_by}. Evidence hash ` +
+      `${approval.evidence_sha256.slice(0, 16)}…`
+    : summary.decision === null ? "No decision was made, so nothing was signed." : "";
+  const list = $("scn-verify");
+  list.replaceChildren();
+  const names = Object.keys(data.roles || {}).filter((r) => r !== "HOST");
+  const order = ["HOST", ...names, "GATEWAY", "PROBE", "MODEL"];
+  for (const who of order) {
+    const result = checks && checks[who];
+    if (!result && !names.includes(who)) continue;
+    const li = el("li");
+    li.append(el("span", "who", who));
+    if (!result) {
+      li.append(el("span", "badge", "no trace"), el("span", "", " made no outgoing calls, so there is nothing to check"));
+    } else {
+      li.append(el("span", "badge " + (result.ok ? "ok" : "error"), result.ok ? "trace verified" : "FAILED"),
+        el("span", "", " " + result.summary));
+    }
+    list.append(li);
+  }
 }
 
 function renderModel(model) {
@@ -8323,6 +9087,7 @@ TEST_FILES = [
     "tests/fake_llm.py",
     "tests/test_llm.py",
     "tests/test_gateway.py",
+    "tests/test_approval_trace.py",
     "tests/test_ui.py",
 ]
 
@@ -8345,7 +9110,9 @@ APPENDIX_FILES = [
     "workbench/client/__main__.py",
     "workbench/client/connection.py",
     "workbench/trace/__init__.py",
+    "workbench/trace/__main__.py",
     "workbench/trace/recorder.py",
+    "workbench/trace/chain.py",
     "workbench/trace/transport.py",
     "workbench/scenario/__init__.py",
     "workbench/scenario/world.py",
@@ -8361,6 +9128,7 @@ APPENDIX_FILES = [
     "workbench/scenario/acl.py",
     "workbench/scenario/gateway.py",
     "workbench/scenario/probes.py",
+    "workbench/scenario/approval.py",
     "workbench/scenario/runner.py",
     "workbench/scenario/__main__.py",
     "workbench/ui/__init__.py",
@@ -8761,7 +9529,7 @@ python -m pip install -e . --no-deps            # the workbench package itself
 python -m pip install -r requirements-dev.lock  # optional: tests and hand-off tooling
 python -m pip install -r requirements-llm.lock  # optional: model-driven scenario runs (slice 3)
 
-python -m pytest                                # 82 tests, about 45 seconds
+python -m pytest                                # 100 tests, about 50 seconds
 python -m workbench                             # UI at http://127.0.0.1:8700
 ```
 
@@ -8975,9 +9743,11 @@ approval mode on each HOST call, beside the narrative. At the irreversible step 
 **decision panel** shows the nomination with J2's likelihood, confidence, its drivers, the evidence table and
 the items set aside; enter your name or role and press **Approve**, **Reject** or **Leave pending**. By default
 the agents run behind the policy gateway (see *Identity and the gateway* below); tick the probe option to see
-the calls it refuses. The agents stay up afterwards. Behind the gateway, the Workbench tab is an unsigned
-client and is refused (HTTP 403); untick the gateway option, run again, and you can connect the Workbench tab
-to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that UAS-2 is now on NAI-04. **Stop agents** (or
+the calls it refuses. After the run, **Integrity checks** shows that your decision was signed and verified,
+and whether each participant's trace still verifies (slice 4b). The agents stay up afterwards. Behind the
+gateway, the Workbench tab is an unsigned client and is refused (HTTP 403); untick the gateway option, run
+again, and you can connect the Workbench tab to `http://127.0.0.1:8802/mcp` (J2) and see, for example, that
+UAS-2 is now on NAI-04. **Stop agents** (or
 closing the UI) shuts them down.
 
 **From the command line:**
@@ -8987,6 +9757,7 @@ python -m workbench.scenario run                     # start J2-J6, run the stor
 python -m workbench.scenario run --decision reject --approver "Watch officer"   # unattended
 python -m workbench.scenario run --probe              # slice 4a: then make four calls that must be refused
 python -m workbench.scenario run --no-gateway         # slices 1-3 behaviour: no identities, direct ports
+python -m workbench.trace verify traces\scenario\<run>   # slice 4b: check every trace file's hash chain
 python -m workbench.scenario up --no-gateway          # keep J2-J6 running (Ctrl+C) to explore them from the UI
 python -m workbench.scenario world                   # print the synthetic world as JSON
 ```
@@ -9157,10 +9928,66 @@ machine, and it needs only the standard library); no replay cache within the 60 
 read a process's environment can read its key. A real deployment would use mutual TLS or a key service.
 These are teaching controls in a synthetic exercise, not accredited security.
 
+### Signed approvals and tamper-evident traces (slice 4b)
+
+Slice 4a proves *which agent* sent a request. Two gaps remain: the human approval record that J3 requires is
+just JSON that any caller could write, and a trace file can be edited after the fact without anyone noticing.
+Slice 4b closes both, using Ed25519 and SHA-256 from the `cryptography` package that the MCP SDK already
+installs (no new dependency). It is always on, with or without the gateway.
+
+* **Signed human approvals** (`workbench/scenario/approval.py`). At run start the host (the operator console)
+  generates an Ed25519 key pair in memory. J3 receives only the public key, in its environment. When a person
+  decides, the host signs the `humanApproval` record in `_meta`:
+
+  ```json
+  {"approver": "Watch officer", "decision": "approve", "decided_at": "2026-12-20T17:05:00+00:00",
+   "nomination_id": "N-1", "evidence_sha256": "1fc61fef...", "algorithm": "Ed25519",
+   "key_fingerprint": "ed25519:4dca4b8a5af26220", "signature": "zYluvoa0..."}
+  ```
+
+  `evidence_sha256` is a hash of the evidence the person was shown (canonical JSON of the nomination's
+  `evidence`). `decide_engagement` in J3 verifies the signature with the public key, checks that
+  `nomination_id`, `decision` and `approver` equal the call's arguments, and recomputes the evidence hash from
+  the nomination it holds. Any difference is a refusal with the reason: no record, an unsigned record, another
+  key, an altered record, a call that differs from what was signed, or different evidence. J3 can check an
+  approval but never make one, and a model cannot make one either (the private key is not in any tool or
+  prompt). The decision record in J3 and `summary.json` keep the signature, the key fingerprint and the
+  evidence hash; the private key is never written anywhere (the tests check this). With `up`, nobody holds the
+  private key, so `decide_engagement` cannot be called by hand.
+* **Hash-chained traces** (`workbench/trace/chain.py`). Every record that `TraceRecorder` writes, and every
+  line of `GATEWAY/decisions.jsonl` and `MODEL/transcript.jsonl`, gains two fields: `prev_hash` (the previous
+  record's `hash`; 64 zeros for the first) and `hash` (SHA-256 of the record's canonical JSON: sorted keys, no
+  whitespace, every field except `hash`). Each hash covers the one before it, so changing, deleting or
+  reordering any record breaks the chain from that point.
+
+  ```powershell
+  python -m workbench.trace verify traces\scenario\20261220T232537Z
+  ```
+  ```
+  OK      traces\scenario\20261220T232537Z\GATEWAY\decisions.jsonl  OK (76 records)
+  OK      traces\scenario\20261220T232537Z\HOST\20261220T232538_453958Z.jsonl  OK (56 records)
+  FAILED  traces\scenario\20261220T232537Z\J2\20261220T232538_027589Z.jsonl  FAILED at seq 5: edited. The record's content no longer matches its hash.
+  6 of 7 file(s) verified.
+  ```
+
+  Arguments are files or directories. The command reports the first seq that fails and why: **edited** (the
+  content does not match its hash, or the record was re-hashed and the next one still links to the original),
+  **removed** (a seq is missing) or **reordered** (a seq appears out of place). Exit status 0 means every file
+  verified. `run` and the Scenario tab run the same check per participant at the end of each run and store
+  it in `summary.json` as `trace_verification`.
+
+**Teaching limits, on purpose:** the key stands for the operator console, not for a named person (that needs a
+smart card or similar), and it is only as safe as the host process. A hash chain detects edits by someone who
+does not recompute it; anyone who can rewrite the whole file can recompute every hash, and cutting records off
+the end leaves a shorter chain that still verifies. Real systems sign the latest hash or copy it to a place
+the writer cannot change. These are teaching controls in a synthetic exercise, not accredited security; have
+your security officer review any use beyond that.
+
 ### Run directory
 
 Each run writes `traces/scenario/<timestamp>/`: one trace directory per participant (`HOST`, `J2` ... `J6`),
-each agent's log, `hops.txt`, `summary.json` (assessments, approvals, decision and who made it) and, for a
+each agent's log, `hops.txt`, `summary.json` (assessments, approvals, the decision with its signature and who
+made it, and each participant's trace check) and, for a
 model-driven run, `MODEL/transcript.jsonl`. With the gateway: `GATEWAY/decisions.jsonl` and `GATEWAY.log`;
 with `--probe`, the probes' own trace in `PROBE/`.
 
@@ -9173,7 +10000,7 @@ uses only public doctrine terms, but it does depict a notional staff workflow.
 
 | | Packages | Why |
 |---|---|---|
-| Runtime | `mcp==2.4.0` and its 27 transitive pins in `requirements.lock` | The SDK already brings Starlette, Uvicorn, httpx2, anyio and pydantic, which the UI and trace reuse. **No other runtime dependency was added.** |
+| Runtime | `mcp==2.4.0` and its 27 transitive pins in `requirements.lock` | The SDK already brings Starlette, Uvicorn, httpx2, anyio, pydantic and `cryptography`, which the UI, trace and slice 4b's Ed25519 signatures reuse. **No other runtime dependency was added.** |
 | Dev only | `pytest`, `python-docx`, `fpdf2` (+ pins in `requirements-dev.lock`) | Tests and the hand-off document build. `colorama` is pulled in by pytest on Windows only. |
 | Optional: model-driven runs | `anthropic==2.23.0`, `openai==3.74.1` (+ `jiter`, `sniffio`, `docstring_parser` in `requirements-llm.lock`; extras `.[anthropic]`, `.[openai]`, `.[llm]`) | Only for `--driver model` with a real model. The official SDKs handle authentication, retries, timeouts and response types for each API; hand-writing those HTTP calls would be more code to review and get wrong. Both reuse the `httpx2`, `anyio` and `pydantic` that `mcp` already installs, so they add five packages. Install only the one your enterprise endpoint speaks. Everything else, including the scripted provider and the tests that need no SDK, works without them. |
 
@@ -9188,12 +10015,13 @@ workbench/
   __init__.py  __main__.py  netutil.py
   server/   __main__.py  app.py  glossary.py  glossary.json  status.py
   scenario/ __main__.py  world.py  fusion.py  agents.py  policy.py  vignette.py  hops.py  processes.py  runner.py
-            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py
+            llm.py  driver.py  identity.py  acl.py  gateway.py  probes.py  approval.py
   client/   __main__.py  connection.py
-  trace/    recorder.py  transport.py
+  trace/    __main__.py  recorder.py  transport.py  chain.py
   ui/       app.py  static/{index.html, style.css, app.js}
 tests/      conftest.py  e2e_helpers.py  test_glossary.py  test_e2e_stdio.py  test_e2e_http.py  test_trace.py
-            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py  test_ui.py
+            test_server_status.py  test_scenario.py  test_llm.py  fake_llm.py  test_gateway.py
+            test_approval_trace.py  test_ui.py
 scripts/    build_handoff.py  smoke_inmemory.py
 docs/handoff/  MCP_Workbench_Handoff.{md,docx,pdf}
 ```
@@ -9242,9 +10070,8 @@ format. Older VS Code builds in the enclave may only understand the second form.
 **Scenario slices.** Slice 1 (scripted agents and the command line), slice 2 (the Scenario tab with
 live swimlanes and the decision panel) and slice 3 (a model choosing the calls through the same host policy,
 with Anthropic and OpenAI-compatible adapters) and slice 4a (an identity per agent and a default-deny gateway
-on `Mcp-Method`/`Mcp-Name`) are done. Slice 4b: human approvals signed by the host and verified by J3
-(Ed25519, from the `cryptography` package the SDK already installs), and a hash-chained trace with a
-`verify` command.
+on `Mcp-Method`/`Mcp-Name`) and slice 4b (human approvals signed by the host and verified by J3, and
+hash-chained traces with a `verify` command) are done.
 
 **Week 3: an agent loop with a model toggle, for any server.** The scenario's slice 3 already contains the
 loop (`tools/list` → give the tools to a model → run each call with `tools/call` → return the results →
